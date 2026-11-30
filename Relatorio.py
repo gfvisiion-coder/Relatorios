@@ -167,7 +167,38 @@ def _runtime_db_cache():
         "latest": None,
         "estado_ok": False,
         "index_ok": set(),
+        "db_error": None,
+        "db_error_at": 0.0,
     }
+
+
+def _registrar_erro_turso(exc):
+    """Registra em memória a última oscilação do banco."""
+    try:
+        cache = _runtime_db_cache()
+        with cache["lock"]:
+            cache["db_error"] = str(exc)
+            cache["db_error_at"] = time.monotonic()
+    except Exception:
+        pass
+
+
+def _limpar_erro_turso():
+    try:
+        cache = _runtime_db_cache()
+        with cache["lock"]:
+            cache["db_error"] = None
+            cache["db_error_at"] = 0.0
+    except Exception:
+        pass
+
+
+def _tabela_conhecida_persistente(nome_tabela):
+    try:
+        tabelas = globals().get("TABELAS_TURSO", set())
+        return str(nome_tabela) in tabelas or str(nome_tabela).startswith("__")
+    except Exception:
+        return False
 
 
 def _turso_value(value):
@@ -208,8 +239,12 @@ def _turso_decode(value):
     return value.get("value")
 
 
-def turso_request(sql, args=None, want_rows=True, timeout=30):
-    """Executa uma instrução SQL diretamente na API HTTP do Turso."""
+def turso_request(sql, args=None, want_rows=True, timeout=30, _tentativa_sql=0):
+    """Executa SQL diretamente na API HTTP do Turso.
+
+    SELECT/PRAGMA podem ser repetidos com segurança quando o Turso responde
+    com erro temporário no stream. Escritas nunca são repetidas automaticamente.
+    """
     stmt = {"sql": sql, "want_rows": want_rows}
     if args:
         stmt["args"] = [_turso_value(v) for v in args]
@@ -223,7 +258,10 @@ def turso_request(sql, args=None, want_rows=True, timeout=30):
     }
 
     sql_inicio = str(sql or "").lstrip().upper()
-    leitura_segura = sql_inicio.startswith("SELECT") or sql_inicio.startswith("PRAGMA")
+    leitura_segura = (
+        sql_inicio.startswith("SELECT")
+        or sql_inicio.startswith("PRAGMA")
+    )
 
     resp = _post_turso(
         payload,
@@ -232,21 +270,42 @@ def turso_request(sql, args=None, want_rows=True, timeout=30):
     )
 
     if resp.status_code != 200:
-        raise RuntimeError(f"Turso HTTP {resp.status_code}: {resp.text[:1000]}")
+        raise RuntimeError(
+            f"Turso HTTP {resp.status_code}: {resp.text[:1000]}"
+        )
 
     try:
         data = resp.json()
     except Exception as exc:
-        raise RuntimeError(f"Resposta inválida do Turso: {resp.text[:1000]}") from exc
+        raise RuntimeError(
+            f"Resposta inválida do Turso: {resp.text[:1000]}"
+        ) from exc
 
     results = data.get("results", [])
     if not results:
-        raise RuntimeError(f"O Turso não retornou resultado: {data}")
+        raise RuntimeError(
+            f"O Turso não retornou resultado: {data}"
+        )
 
     first = results[0]
     if first.get("type") == "error":
         err = first.get("error", {})
-        raise RuntimeError(f"Erro SQL Turso: {err.get('message', err)}")
+        mensagem = str(err.get("message", err))
+
+        if leitura_segura and _tentativa_sql < 2:
+            _reset_http_session()
+            time.sleep(0.35 * (2 ** _tentativa_sql))
+            return turso_request(
+                sql,
+                args=args,
+                want_rows=want_rows,
+                timeout=timeout,
+                _tentativa_sql=_tentativa_sql + 1,
+            )
+
+        raise RuntimeError(
+            f"Erro SQL Turso: {mensagem}"
+        )
 
     result = first.get("response", {}).get("result", {})
     return result
@@ -271,15 +330,42 @@ def _sql_type(series):
 def tabela_existe(nome_tabela):
     cache = _runtime_db_cache()
     agora = time.monotonic()
+
     with cache["lock"]:
         item = cache["exists"].get(nome_tabela)
         if item and agora - item[0] < 300:
             return item[1]
-    result = turso_request("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", [nome_tabela], True)
-    existe = bool(result.get("rows"))
-    with cache["lock"]:
-        cache["exists"][nome_tabela] = (agora, existe)
-    return existe
+
+    try:
+        result = turso_request(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name=? LIMIT 1",
+            [nome_tabela],
+            True,
+        )
+        existe = bool(result.get("rows"))
+
+        with cache["lock"]:
+            cache["exists"][nome_tabela] = (agora, existe)
+
+        _limpar_erro_turso()
+        return existe
+
+    except Exception as exc:
+        _registrar_erro_turso(exc)
+
+        with cache["lock"]:
+            item_antigo = cache["exists"].get(nome_tabela)
+
+        if item_antigo is not None:
+            return bool(item_antigo[1])
+
+        # Se o banco está oscilando, assumir que uma tabela persistente
+        # conhecida existe é mais seguro do que disparar recriação de dados.
+        if _tabela_conhecida_persistente(nome_tabela):
+            return True
+
+        raise
 
 
 def _marcar_tabela_existe(nome_tabela, existe=True):
@@ -445,50 +531,96 @@ def _carregar_tabela_bruta(nome_tabela):
     cache = _runtime_db_cache()
     agora = time.monotonic()
     ttl = _table_ttl(nome_tabela)
+
     with cache["lock"]:
         item = cache["tables"].get(nome_tabela)
         if item and agora - item[0] < ttl:
             return item[1].copy()
-    result = turso_request(f"SELECT * FROM {_quote_identifier(nome_tabela)}", want_rows=True)
-    cols = [c.get("name") for c in result.get("cols", [])]
-    rows = [[_turso_decode(v) for v in row] for row in result.get("rows", [])]
-    df = pd.DataFrame(rows, columns=cols)
-    with cache["lock"]:
-        cache["tables"][nome_tabela] = (agora, df)
-    return df.copy()
+
+    try:
+        result = turso_request(
+            f"SELECT * FROM {_quote_identifier(nome_tabela)}",
+            want_rows=True,
+        )
+        cols = [c.get("name") for c in result.get("cols", [])]
+        rows = [
+            [_turso_decode(v) for v in row]
+            for row in result.get("rows", [])
+        ]
+        df = pd.DataFrame(rows, columns=cols)
+
+        with cache["lock"]:
+            cache["tables"][nome_tabela] = (agora, df)
+
+        _limpar_erro_turso()
+        return df.copy()
+
+    except Exception as exc:
+        _registrar_erro_turso(exc)
+
+        with cache["lock"]:
+            item_antigo = cache["tables"].get(nome_tabela)
+
+        if item_antigo is not None:
+            return item_antigo[1].copy()
+
+        raise
 
 
 def _carregar_ultimos_apontamentos():
-    _garantir_estado_maquinas()
     cache = _runtime_db_cache()
     agora = time.monotonic()
+
     with cache["lock"]:
         item = cache.get("latest")
         if item and agora - item[0] < 2.0:
             return item[1].copy()
-    estado = "__estado_maquinas"
-    result = turso_request(f'SELECT "Setor", "Maquina", "Operador", "Status", "Hora" FROM {_quote_identifier(estado)}', want_rows=True)
-    cols = [c.get("name") for c in result.get("cols", [])]
-    rows = [[_turso_decode(v) for v in row] for row in result.get("rows", [])]
-    df = pd.DataFrame(rows, columns=cols)
-    if df.empty:
-        df = pd.DataFrame(
+
+    try:
+        _garantir_estado_maquinas()
+        estado = "__estado_maquinas"
+        result = turso_request(
+            f'SELECT "Setor", "Maquina", "Operador", "Status", "Hora" '
+            f'FROM {_quote_identifier(estado)}',
+            want_rows=True,
+        )
+        cols = [c.get("name") for c in result.get("cols", [])]
+        rows = [
+            [_turso_decode(v) for v in row]
+            for row in result.get("rows", [])
+        ]
+        df = pd.DataFrame(rows, columns=cols)
+
+        if df.empty:
+            df = pd.DataFrame(
+                columns=["Setor", "Maquina", "Operador", "Status", "Hora"]
+            )
+
+        if "Status" in df.columns and not df.empty:
+            normalizador = globals().get(
+                "_normalizar_status_operacional_atual"
+            )
+            if callable(normalizador):
+                df["Status"] = df["Status"].apply(normalizador)
+
+        with cache["lock"]:
+            cache["latest"] = (agora, df)
+
+        _limpar_erro_turso()
+        return df.copy()
+
+    except Exception as exc:
+        _registrar_erro_turso(exc)
+
+        with cache["lock"]:
+            item_antigo = cache.get("latest")
+
+        if item_antigo is not None:
+            return item_antigo[1].copy()
+
+        return pd.DataFrame(
             columns=["Setor", "Maquina", "Operador", "Status", "Hora"]
         )
-
-    # Normalização central:
-    # todas as telas passam a receber o MESMO estado operacional.
-    if "Status" in df.columns and not df.empty:
-        normalizador = globals().get(
-            "_normalizar_status_operacional_atual"
-        )
-        if callable(normalizador):
-            df["Status"] = df["Status"].apply(normalizador)
-
-    with cache["lock"]:
-        cache["latest"] = (agora, df)
-
-    return df.copy()
 
 
 def _reconstruir_estado_maquinas():
@@ -536,7 +668,12 @@ def carregar_tabela(nome_tabela, colunas_padrao=None, **kwargs):
             df = pd.DataFrame(columns=colunas_padrao)
         return df
     except Exception as exc:
-        if not tabela_existe(nome_tabela):
+        _registrar_erro_turso(exc)
+        try:
+            existe = tabela_existe(nome_tabela)
+        except Exception:
+            existe = True
+        if not existe:
             return pd.DataFrame(columns=colunas_padrao)
         raise exc
 
@@ -2717,7 +2854,12 @@ def _to_csv_persistente(self, path_or_buf=None, *args, **kwargs):
 def _exists_persistente(path):
     tabela = _nome_tabela_caminho(path)
     if tabela:
-        return tabela_existe(tabela)
+        try:
+            return tabela_existe(tabela)
+        except Exception as exc:
+            _registrar_erro_turso(exc)
+            # Não converte oscilação de rede em "arquivo não existe".
+            return True
     return _original_exists(path)
 
 
@@ -3521,9 +3663,16 @@ def inicializar_armarios():
         _salvar_armarios_protegido(novo, origem="migracao_estrutura")
 
 def exibir_alertas_preset():
-    if st.session_state.get('perfil') not in ['preset', 'adm']: return
-    
-    if os.path.exists(ARQUIVO_ALERTAS):
+    if st.session_state.get('perfil') not in ['preset', 'adm']:
+        return
+
+    try:
+        alertas_existem = os.path.exists(ARQUIVO_ALERTAS)
+    except Exception as exc:
+        _registrar_erro_turso(exc)
+        alertas_existem = False
+
+    if alertas_existem:
         # O alerta é informativo; uma oscilação de rede nunca deve derrubar
         # a tela inteira de Armários. Leituras do Turso já tentam novamente,
         # e aqui há uma última proteção para manter a página funcionando.
