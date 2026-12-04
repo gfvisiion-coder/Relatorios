@@ -2647,11 +2647,17 @@ def _eco_snapshot_stmt(snapshot_id,data,origem,operador,where=None,where_args=No
     # Um registro JSON contém a fotografia completa, em vez de N linhas.
     tab=_quote_identifier(ARQUIVO_ARMARIOS)
     obj=','.join("'"+c+"',COALESCE(CAST("+_quote_identifier(c)+" AS TEXT),'')" for c in _ARMARIO_COLUNAS_SQL)
+    # O parser SQL do Turso pode rejeitar HAVING sem GROUP BY, mesmo
+    # quando SQLite aceita. Agregue primeiro e filtre na consulta externa.
+    # A condição da gaveta fica FORA da agregação: o backup continua completo.
     sql=f"""INSERT INTO otec_v3_snapshots(snapshot_id,data,origem,operador,linhas,ocupadas,dados)
-       SELECT ?,?,?,?,COUNT(*),COALESCE(SUM(CASE WHEN TRIM(COALESCE(Ordem,''))<>'' OR TRIM(COALESCE(Item,''))<>'' OR UPPER(TRIM(COALESCE(Status,'')))<>'VAZIO' THEN 1 ELSE 0 END),0),json_group_array(json_object({obj})) FROM {tab}"""
+       SELECT ?,?,?,?,snap.linhas,snap.ocupadas,snap.dados
+       FROM (SELECT COUNT(*) AS linhas,
+         COALESCE(SUM(CASE WHEN TRIM(COALESCE(Ordem,''))<>'' OR TRIM(COALESCE(Item,''))<>'' OR UPPER(TRIM(COALESCE(Status,'')))<>'VAZIO' THEN 1 ELSE 0 END),0) AS ocupadas,
+         json_group_array(json_object({obj})) AS dados FROM {tab}) AS snap
+       WHERE snap.linhas>0"""
     if where:
-        sql+=f' HAVING EXISTS (SELECT 1 FROM {tab} WHERE {where})'
-    else: sql+=' HAVING COUNT(*)>0'
+        sql+=f' AND EXISTS (SELECT 1 FROM {tab} WHERE {where})'
     return sql,[snapshot_id,data,str(origem),operador]+list(where_args or [])
 
 
