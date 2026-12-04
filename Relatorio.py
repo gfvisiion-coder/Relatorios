@@ -2646,7 +2646,7 @@ def _atualizar_gaveta_armario_rapido(
     armario,
     posicao,
     campos,
-    origem="alteracao_gaveta", esperado=None, operador_override=None, apontamento=None
+    origem="alteracao_gaveta", esperado=None, operador_override=None, apontamento=None, esperado_bruto=False
 ):
     """Atualiza uma gaveta, com fotografia JSON e auditoria na mesma transação.
 
@@ -2692,7 +2692,7 @@ def _atualizar_gaveta_armario_rapido(
         apontamento = dict(apontamento)
         apontamento['Status'] = _agendamento_unico_status(apontamento['Status'])
 
-    snapshot_id = datetime.now(FUSO_BR).strftime("%Y%m%d_%H%M%S_%f")
+    snapshot_id = datetime.now(FUSO_BR).strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid.uuid4().hex[:8]
     snapshot_data = datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M:%S")
     operador = str(
         operador_override or st.session_state.get("operador", "SISTEMA") or "SISTEMA"
@@ -2718,8 +2718,19 @@ def _atualizar_gaveta_armario_rapido(
     where_args = [armario,pos_num,armario,pos_num]
     if esperado is not None:
         for col in ('Ordem','Item','Status','Rebolo','Observacao','Data_Hora'):
-            where += f' AND COALESCE(CAST({_quote_identifier(col)} AS TEXT),\'\')=?'
-            where_args.append(str(esperado.get(col,'') or ''))
+            valor = esperado.get(col, '')
+            valor = '' if pd.isna(valor) else str(valor)
+            expr = f"COALESCE(CAST({_quote_identifier(col)} AS TEXT),'')"
+            if not esperado_bruto:
+                # As telas usam _normalizar_armarios_df; compare na mesma representação.
+                if col in ('Ordem','Item'):
+                    expr = f"TRIM(REPLACE({expr},'.0',''))"
+                    valor = valor.replace('.0','').strip()
+                elif col == 'Status':
+                    expr = f'TRIM({expr})'
+                    valor = valor.strip()
+            where += f' AND {expr}=?'
+            where_args.append(valor)
     update_args = list(campos.values()) + where_args
     def novo(col):
         return '?' if col in campos else _quote_identifier(col)
@@ -2744,8 +2755,11 @@ def _atualizar_gaveta_armario_rapido(
     if apontamento:
         vals=[apontamento.get(c,'') for c in _V2_COLS]
         op_tab=_quote_identifier(ARQUIVO_DADOS)
-        steps.append(_stmt_batch(f'INSERT INTO {op_tab} (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE changes()=1',vals,condition={'type':'ok','step':5}))
-        steps.append(_stmt_batch('INSERT INTO "__estado_maquinas" (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE changes()=1 ON CONFLICT(Maquina) DO UPDATE SET Setor=excluded.Setor,Operador=excluded.Operador,Status=excluded.Status,Hora=excluded.Hora',vals,condition={'type':'ok','step':6}))
+        # O snapshot só existe quando a gaveta corresponde exatamente ao esperado.
+        # BEGIN IMMEDIATE protege a mesma condição até a baixa e o apontamento.
+        guarda = 'EXISTS (SELECT 1 FROM otec_v3_snapshots WHERE snapshot_id=?)'
+        steps.append(_stmt_batch(f'INSERT INTO {op_tab} (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE {guarda}',vals+[snapshot_id],condition={'type':'ok','step':5}))
+        steps.append(_stmt_batch(f'INSERT INTO "__estado_maquinas" (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE {guarda} ON CONFLICT(Maquina) DO UPDATE SET Setor=excluded.Setor,Operador=excluded.Operador,Status=excluded.Status,Hora=excluded.Hora',vals+[snapshot_id],condition={'type':'ok','step':6}))
     steps.append(_stmt_batch('COMMIT',condition={'type':'ok','step':len(steps)-1}))
     steps.append(_stmt_batch('ROLLBACK',condition={'type':'or','conds':[{'type':'error','step':i} for i in range(len(steps))]}))
 
@@ -3694,7 +3708,12 @@ def dar_baixa_armario(ordem_alvo, operador_nome="SISTEMA", maq_id=None, setor=No
     op = re.sub(r'\.0$', '', str(ordem_alvo or '').strip()).lstrip('0').upper()
     if not op or not maq_id or not setor or not tabela_existe(ARQUIVO_ARMARIOS):
         return False
-    df = _normalizar_armarios_df(_v2_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS)}'))
+    # Leia a fotografia bruta apenas no clique de início. A versão normalizada
+    # serve para localizar a gaveta, a bruta para proteger a escrita concorrente.
+    dados_brutos = turso_request(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS)}', want_rows=True)
+    df_bruto = pd.DataFrame([[_turso_decode(v) for v in row] for row in dados_brutos.get('rows', [])],
+                           columns=[c['name'] for c in dados_brutos.get('cols', [])], dtype=object)
+    df = _normalizar_armarios_df(df_bruto)
     gav = _v2_gaveta_maquina(f'{setor} {maq_id}',df)
     if not gav:
         return False
@@ -3703,9 +3722,13 @@ def dar_baixa_armario(ordem_alvo, operador_nome="SISTEMA", maq_id=None, setor=No
         # Nunca baixa outra OP, outro setor ou outra máquina como fallback.
         if op_gav: st.warning(f"Gaveta {gav['Posicao']}: OP {op_gav} mantida. OP solicitada {op} é diferente.")
         return False
+    idx = df.index[(df.Armario == gav['Armario']) & (df.Posicao == gav['Posicao'])]
+    if len(idx) != 1:
+        return False
+    gav_bruta = df_bruto.loc[idx[0]].to_dict()
     _atualizar_gaveta_armario_rapido(gav['Armario'],gav['Posicao'],{
         'Ordem':'','Item':'','Status':'VAZIO','Data_Hora':datetime.now(FUSO_BR).strftime('%H:%M'),'Observacao':'','Rebolo':''},
-        origem='baixa_inicio_setup', esperado=gav, operador_override=operador_nome, apontamento=apontamento)
+        origem='baixa_inicio_setup', esperado=gav_bruta, operador_override=operador_nome, apontamento=apontamento, esperado_bruto=True)
     # A auditoria definitiva está na mesma transação da baixa. O alerta legado é adicional.
     try:
         salvar_csv({'Data_Hora':datetime.now(FUSO_BR).strftime('%d/%m/%Y %H:%M'), 'Armario':gav['Armario'], 'Maquina':gav['Posicao'],'Ordem_Retirada':op,'Item':gav['Item'],'Rebolo':gav['Rebolo'],'Preparador':operador_nome},ARQUIVO_ALERTAS)
@@ -4970,7 +4993,7 @@ def painel_controle_maquina(maq_id, setor):
                     else:
                         troca_rebolo = bool(troca_rebolo_guia)
 
-                is_guia = (setor != "AFC" and tipo_setup == "GUIA") or "GUIA" in st_atual.upper()
+                is_guia = (setor != "AFC" and tipo_setup == "GUIA")
 
                 op_pre, item_pre = "", ""
                 if "[Ordem:" in st_atual:
@@ -5023,12 +5046,12 @@ def painel_controle_maquina(maq_id, setor):
                                 disabled=True
                             )
                         else:
-                            st.error(
-                                "⚠️ A gaveta desta máquina não possui OP e Item completos. "
-                                "Alimente/corrija o armário antes de salvar a HASTE."
+                            _usi_aviso_escuro(
+                                "Gaveta sem OP ou item completo. Você pode salvar a programação normalmente. "
+                                "O Pré-Set receberá a pendência de abastecimento.", tipo="warning"
                             )
-                            ordem_atual = ""
-                            item_atual = ""
+                            ordem_atual = op_armario or ""
+                            item_atual = item_armario or ""
                     else:
                         # AFC / SEQUÊNCIA permanecem no fluxo existente.
                         ordem_atual = st.text_input(
@@ -5047,6 +5070,12 @@ def painel_controle_maquina(maq_id, setor):
                     item_atual = item_pre
                     st.info("ℹ️ Setup de GUIA: O Programa, a OP e o Item da haste atual serão mantidos automaticamente.")
 
+                if not is_guia:
+                    _usi_aviso_escuro(
+                        "A conferência física da gaveta será solicitada após salvar, "
+                        "ao preparador responsável. A gaveta vazia não impede o cadastro.", tipo="info"
+                    )
+
                 st.markdown(
                     "<hr style='margin: 10px 0px; border-color: #27272A;'>",
                     unsafe_allow_html=True
@@ -5055,11 +5084,6 @@ def painel_controle_maquina(maq_id, setor):
                 if st.form_submit_button("💾 Salvar Registro", type="primary"):
                     if not hora_relatorio.strip():
                         st.error("⚠️ O campo de horário é obrigatório!")
-                    elif is_rtf_haste_config and (not op_armario or not item_armario):
-                        st.error(
-                            "⚠️ HASTE sem OP/Item completos no armário. "
-                            "O registro não foi salvo."
-                        )
                     elif prep_sugerido.strip() and not is_guia and prog_status_prep == "-- Vá até a máquina e verifique --":
                         st.error("⚠️ Como você sugeriu um preparador, é OBRIGATÓRIO verificar na máquina se o Programa está OK!")
                     else:
@@ -5267,14 +5291,28 @@ def painel_controle_maquina(maq_id, setor):
                 
                 bloquear_inicio = False
                 msg_bloqueio = ""
-                if "[AGENDADO:" in status_atual.upper() or "AGENDADA PARA" in status_atual.upper():
-                    try:
-                        hora_agend = status_atual.split("AGENDADA PARA")[1].strip().split(" ")[0] if "AGENDADA PARA" in status_atual else status_atual.split("[AGENDADO:")[1].split("]")[0].strip()
-                        turno_agend = obter_turno_por_horario(hora_agend)
-                        if turno_agend != st.session_state.get('turno') and st.session_state.get('perfil') != 'adm':
+                hora_agend = _extrair_horario_agendamento(status_atual)
+                if hora_agend and st.session_state.get('perfil') != 'adm':
+                    turno_agend = obter_turno_por_horario(hora_agend)
+                    turno_usuario = st.session_state.get('turno')
+                    if turno_agend != turno_usuario:
+                        agora_inicio = datetime.now(FUSO_BR)
+                        referencia = agora_inicio
+                        # Para agenda legada, use a data em que o estado foi registrado,
+                        # evitando interpretar uma preparação atrasada como futura.
+                        if _extrair_data_agendamento(status_atual) is None:
+                            try:
+                                reg = _eco_select('SELECT instante, Status FROM otec_v2_eventos WHERE Maquina=? ORDER BY id DESC LIMIT 1',[f"{setor} {maq_id}"],ttl=8)
+                                if not reg.empty and _extrair_horario_agendamento(reg.iloc[0]['Status']) == hora_agend:
+                                    referencia = _v2_dt(reg.iloc[0]['instante'])
+                            except Exception:
+                                pass
+                        _, alvo_inicio = _resolver_agendamento_status(status_atual, referencia)
+                        if alvo_inicio is None or alvo_inicio > agora_inicio:
                             bloquear_inicio = True
-                            msg_bloqueio = f"⚠️ Setup programado para o {turno_agend}. Apenas operadores daquele turno podem iniciar."
-                    except: pass
+                            msg_bloqueio = f"⚠️ Setup futuro programado para o {turno_agend}. Apenas operadores daquele turno podem iniciar."
+                        else:
+                            st.caption("Preparação pendente do turno anterior — início liberado.")
 
                 if bloquear_inicio: st.warning(msg_bloqueio)
                 
@@ -5465,12 +5503,20 @@ def painel_controle_maquina(maq_id, setor):
                             st_andamento += f" [Ordem: {nova_ordem_limpa}]"
                         apontamento={"Setor":setor,"Maquina":f"{setor} {maq_id}","Operador":st.session_state['operador'],"Status":st_andamento,"Hora":hora_br_str}
                         baixou=False
-                        if not is_guia and nova_ordem_limpa:
-                            baixou=dar_baixa_armario(nova_ordem_limpa,nome_final,maq_id=maq_id,setor=setor,apontamento=apontamento)
-                        if is_haste and not baixou:
-                            st.error('A OP da gaveta mudou ou não está disponível. Atualize e confira antes de iniciar Haste.')
+                        try:
+                            if not is_guia and nova_ordem_limpa:
+                                baixou=dar_baixa_armario(nova_ordem_limpa,nome_final,maq_id=maq_id,setor=setor,apontamento=apontamento)
+                            if is_haste and not baixou:
+                                _invalidar_cache_turso(ARQUIVO_ARMARIOS)
+                                st.error('A OP da gaveta mudou ou não está disponível. Confira a gaveta e reabra a máquina antes de iniciar Haste.')
+                                return
+                            if not baixou:
+                                salvar_csv(apontamento,ARQUIVO_DADOS)
+                        except Exception as exc:
+                            _invalidar_cache_turso(ARQUIVO_ARMARIOS)
+                            _invalidar_cache_turso(ARQUIVO_DADOS)
+                            st.error(f'Não foi possível confirmar o início da preparação: {exc}. Confira o estado da máquina antes de tentar novamente.')
                             return
-                        if not baixou: salvar_csv(apontamento,ARQUIVO_DADOS)
                         st.session_state['maq_ativa'] = None
                         del st.session_state[flow_key]
                         st.success("✅ Preparação iniciada!")
@@ -16995,7 +17041,7 @@ def _v2_pendencias_impl():
     partes=[]
     for i in range(0,len(candidatos),40):
         lote=candidatos[i:i+40]
-        sql=' UNION ALL '.join('SELECT * FROM (SELECT id,Maquina,Status FROM otec_v2_eventos WHERE Maquina=? ORDER BY id DESC LIMIT 100)' for _ in lote)
+        sql=' UNION ALL '.join('SELECT * FROM (SELECT id,Maquina,Status,Operador FROM otec_v2_eventos WHERE Maquina=? ORDER BY id DESC LIMIT 100)' for _ in lote)
         partes.append(_v2_select(sql,lote))
     ev_todos=pd.concat(partes,ignore_index=True).sort_values('id',ascending=False)
     pend=[]; agora=datetime.now(FUSO_BR)
@@ -17007,17 +17053,21 @@ def _v2_pendencias_impl():
         # Identidade do ciclo: primeiro evento após o último estado sem setup.
         ev=ev_todos[ev_todos.Maquina.eq(maq)]
         ciclo=row['id']
+        autor_ciclo=row.get('Operador','')
         for e in ev.to_dict('records'):
             if not _classificar_preparacao_home(e['Status']): break
             ciclo=e['id']
+            autor_ciclo=e.get('Operador','')
         prep=re.search(r'\[Prep(?:\. Sugerido)?\s*:\s*([^\]]+)\]',status,re.I)
-        nome=prep.group(1).strip().upper() if prep else ''
+        # Sem sugerido, solicita a conferência ao autor do ciclo, sem
+        # acrescentar um preparador fictício à programação ou ao relatório.
+        nome=prep.group(1).strip().upper() if prep else str(autor_ciclo or '').strip().upper()
         chave=f'{maq}|{ciclo}|{nome}'
         resposta={}
         alvo=_v2_alvo(row)
         delta=int((alvo-agora).total_seconds()/60) if alvo else None
         ordem=str(gav['Ordem']).strip()
-        vazio=not ordem or _v2_norm(gav['Status'])=='VAZIO'
+        vazio=not ordem or _v2_norm(gav['Status'])=='VAZIO' or (str(maq).startswith('RTF') and 'HASTE' in _v2_norm(status) and not str(gav['Item']).strip())
         pend.append({'chave':chave,'maq':maq,'nome':nome,'gav':gav,'vazio':vazio,'resposta':resposta,'alvo':alvo,'delta':delta,'status':status})
     chaves=[p['chave'] for p in pend]
     confs={}
@@ -17039,10 +17089,11 @@ def _v2_tela_conferencia():
     if st.session_state.get('perfil')!='preparador': return
     nome=str(st.session_state.get('operador','')).strip().upper()
     try:
-        itens=[p for p in _v2_pendencias() if p['nome']==nome and not p['resposta']]
+        itens=[p for p in _v2_pendencias() if _v2_norm(p['nome'])==_v2_norm(nome) and nome and not p['resposta']]
         for p in itens:
             g=p['gav']; _usi_aviso_escuro(f"{p['maq']} | Confira fisicamente a gaveta {g['Posicao']} — {g['Armario']}. Existe uma OP para esta preparação?", tipo="warning")
             st.caption(f"OP registrada no aplicativo: {g['Ordem'] or 'nenhuma'}")
+            st.caption("Sua programação já está salva. Responda conforme o armário físico, independentemente do cadastro no aplicativo. Se estiver vazio, o Pré-Set será avisado com prioridade.")
             a,b=st.columns(2)
             if a.button('SIM — tem ordem',key='v2sim'+p['chave'],use_container_width=True):
                 _v2_conferir(p,'SIM'); st.rerun()
@@ -17061,7 +17112,8 @@ def _v2_painel_preset():
             resp=p['resposta'].get('resposta','') if not p['resposta'].get('resolvido') else 'RESOLVIDO'; g=p['gav']; delta=p['delta']
             if not (p['vazio'] or resp=='NAO'): continue
             situacao='Sem horário — verificar necessidade de parada' if delta is None else ('Horário de parada atingido — verificar máquina' if delta<=0 else f'Parada prevista em {delta} min')
-            if resp=='SIM' and p['vazio']: situacao='Divergência: ordem física confirmada, cadastro vazio'
+            if resp=='SIM' and p['vazio']: situacao='Divergência: ordem física confirmada, cadastro vazio ou incompleto'
+            if resp=='NAO': situacao='Gaveta física vazia — confirmado pelo preparador. ' + situacao
             alertas.append({'Prioridade':'URGENTE' if resp=='NAO' or delta is None or delta<=0 else 'ALIMENTAR', 'Máquina':p['maq'],'Armário':g['Armario'],'Gaveta':g['Posicao'],'OP no app':g['Ordem'],'Previsão':p['alvo'].strftime('%d/%m %H:%M') if p['alvo'] else 'Sem horário','Situação':situacao,'Conferência':resp or 'Pendente','Preparador':p['nome']})
         if alertas:
             st.dataframe(pd.DataFrame(alertas).sort_values('Prioridade',ascending=False),hide_index=True,use_container_width=True)
