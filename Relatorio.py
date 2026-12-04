@@ -87,26 +87,38 @@ _TURSO_HEADERS = {
 }
 
 @st.cache_resource(show_spinner=False)
+def _http_local():
+    # Cada thread tem seu próprio pool; uma falha não fecha o pool dos colegas.
+    return threading.local()
+
+
 def _http_session():
+    local = _http_local()
+    sess = getattr(local, 'sess', None)
+    if sess is not None:
+        return sess
     sess = requests.Session()
     adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=0)
     sess.mount("https://", adapter)
     sess.mount("http://", adapter)
     sess.headers.update(_TURSO_HEADERS)
+    local.sess = sess
     return sess
 
 
 def _reset_http_session():
     """Descarta conexões HTTP possivelmente quebradas do pool."""
-    try:
-        sess = _http_session()
-        sess.close()
-    except Exception:
-        pass
-    try:
-        _http_session.clear()
-    except Exception:
-        pass
+    local = _http_local()
+    sess = getattr(local, 'sess', None)
+    if sess is not None:
+        try:
+            sess.close()
+        finally:
+            local.sess = None
+
+
+class _TursoRespostaIncerta(RuntimeError):
+    """A requisição pode ter sido efetivada mesmo sem resposta."""
 
 
 def _post_turso_raw(payload, timeout=30, retry_safe=False):
@@ -155,7 +167,7 @@ def _post_turso_raw(payload, timeout=30, retry_safe=False):
             ultimo_erro = exc
             break
 
-    raise RuntimeError(
+    raise _TursoRespostaIncerta(
         f"Não foi possível acessar o Turso após {tentativas} tentativa(s): {ultimo_erro}"
     ) from ultimo_erro
 
@@ -757,12 +769,16 @@ def _turso_batch_atomico(steps, timeout=30):
     resp = _post_turso(payload, timeout=timeout)
 
     if resp.status_code != 200:
-        raise RuntimeError(f"Turso HTTP {resp.status_code}: {resp.text[:1000]}")
+        classe = _TursoRespostaIncerta if resp.status_code in {408,429,500,502,503,504} else RuntimeError
+        raise classe(f"Turso HTTP {resp.status_code}: {resp.text[:1000]}")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except (ValueError, requests.RequestException) as exc:
+        raise _TursoRespostaIncerta('Resposta incompleta do Turso.') from exc
     results = data.get("results", [])
     if not results:
-        raise RuntimeError(f"O Turso não retornou resultado: {data}")
+        raise _TursoRespostaIncerta("Turso não retornou confirmação da transação.")
 
     first = results[0]
     if first.get("type") == "error":
@@ -771,11 +787,49 @@ def _turso_batch_atomico(steps, timeout=30):
 
     batch_result = first.get("response", {}).get("result", {})
     step_errors = batch_result.get("step_errors", []) or []
+    step_results = batch_result.get("step_results", []) or []
+    if len(step_results) != len(steps) or len(step_errors) != len(steps):
+        raise _TursoRespostaIncerta('Resposta de transação incompleta.')
     erros = [e for e in step_errors if e]
     if erros:
         msg = erros[0].get("message", erros[0]) if isinstance(erros[0], dict) else erros[0]
         raise RuntimeError(f"Erro SQL Turso em transação: {msg}")
     return batch_result
+
+
+def _turso_batch_confirmavel(steps, consulta, args, timeout=60):
+    """Repete SOMENTE batch protegido por comprovante único na mesma transação.
+
+    Retorna None quando o comprovante confirma um COMMIT cuja resposta se perdeu.
+    Não repete erros SQL definitivos nem escritas comuns.
+    """
+    incerto = False
+    ultimo = None
+    for tentativa in range(3):
+        try:
+            return _turso_batch_atomico(steps, timeout=timeout)
+        except Exception as exc:
+            ultimo = exc
+            if isinstance(exc, _TursoRespostaIncerta):
+                incerto = True
+            elif not incerto:
+                raise
+            # Se a primeira resposta se perdeu, um erro de chave duplicada na
+            # repetição também pode indicar que o primeiro COMMIT foi efetivado.
+            try:
+                if turso_request(consulta, args, True).get('rows'):
+                    return None
+            except Exception:
+                pass
+            if not isinstance(exc, _TursoRespostaIncerta):
+                break
+            if tentativa < 2:
+                _reset_http_session()
+                time.sleep(0.35 * (2 ** tentativa))
+    raise _TursoRespostaIncerta(
+        'Não foi possível confirmar a gravação. Verifique o estado da máquina '
+        'antes de tentar novamente.'
+    ) from ultimo
 
 
 def _stmt_batch(sql, args=None, condition=None):
@@ -2646,7 +2700,7 @@ def _atualizar_gaveta_armario_rapido(
     armario,
     posicao,
     campos,
-    origem="alteracao_gaveta", esperado=None, operador_override=None, apontamento=None, esperado_bruto=False
+    origem="alteracao_gaveta", esperado=None, operador_override=None, apontamento=None, esperado_bruto=False, inicio_rid=None
 ):
     """Atualiza uma gaveta, com fotografia JSON e auditoria na mesma transação.
 
@@ -2731,6 +2785,10 @@ def _atualizar_gaveta_armario_rapido(
                     valor = valor.strip()
             where += f' AND {expr}=?'
             where_args.append(valor)
+    if inicio_rid is not None and apontamento:
+        # Recusa uma segunda partida ou uma mudança concorrente da programação.
+        where += f' AND COALESCE((SELECT MAX(rowid) FROM {_quote_identifier(ARQUIVO_DADOS)} WHERE Maquina=?),0)=?'
+        where_args += [apontamento['Maquina'], inicio_rid]
     update_args = list(campos.values()) + where_args
     def novo(col):
         return '?' if col in campos else _quote_identifier(col)
@@ -2763,10 +2821,18 @@ def _atualizar_gaveta_armario_rapido(
     steps.append(_stmt_batch('COMMIT',condition={'type':'ok','step':len(steps)-1}))
     steps.append(_stmt_batch('ROLLBACK',condition={'type':'or','conds':[{'type':'error','step':i} for i in range(len(steps))]}))
 
-    resultado = _turso_batch_atomico(steps, timeout=60)
-    alteradas = (resultado.get('step_results') or [None]*6)[5]
-    if not alteradas or int(alteradas.get('affected_row_count',0)) != 1:
-        raise RuntimeError('Gaveta alterada por outro usuário ou posição inválida. Atualize antes de tentar novamente.')
+    if apontamento and inicio_rid is not None:
+        resultado = _turso_batch_confirmavel(steps,
+            'SELECT 1 FROM otec_v3_snapshots WHERE snapshot_id=?', [snapshot_id])
+    else:
+        resultado = _turso_batch_atomico(steps, timeout=60)
+    # None significa que o snapshot exclusivo confirmou o COMMIT perdido.
+    if resultado is not None:
+        alteradas = (resultado.get('step_results') or [None]*6)[5]
+        if not alteradas or int(alteradas.get('affected_row_count',0)) != 1:
+            # Uma repetição pode não alterar linhas se o primeiro COMMIT ocorreu.
+            if inicio_rid is None or not turso_request('SELECT 1 FROM otec_v3_snapshots WHERE snapshot_id=?',[snapshot_id],True).get('rows'):
+                raise RuntimeError('Gaveta ou programação alterada por outro usuário. Atualize antes de tentar novamente.')
 
     # Só invalida o cache; não precisa reler/regravar a tabela inteira.
     _invalidar_cache_turso(ARQUIVO_ARMARIOS)
@@ -3704,7 +3770,7 @@ def exibir_alertas_preparador():
         st.markdown(html_alertas, unsafe_allow_html=True)
 
 
-def dar_baixa_armario(ordem_alvo, operador_nome="SISTEMA", maq_id=None, setor=None, apontamento=None):
+def dar_baixa_armario(ordem_alvo, operador_nome="SISTEMA", maq_id=None, setor=None, apontamento=None, inicio_rid=None):
     op = re.sub(r'\.0$', '', str(ordem_alvo or '').strip()).lstrip('0').upper()
     if not op or not maq_id or not setor or not tabela_existe(ARQUIVO_ARMARIOS):
         return False
@@ -3728,7 +3794,7 @@ def dar_baixa_armario(ordem_alvo, operador_nome="SISTEMA", maq_id=None, setor=No
     gav_bruta = df_bruto.loc[idx[0]].to_dict()
     _atualizar_gaveta_armario_rapido(gav['Armario'],gav['Posicao'],{
         'Ordem':'','Item':'','Status':'VAZIO','Data_Hora':datetime.now(FUSO_BR).strftime('%H:%M'),'Observacao':'','Rebolo':''},
-        origem='baixa_inicio_setup', esperado=gav_bruta, operador_override=operador_nome, apontamento=apontamento, esperado_bruto=True)
+        origem='baixa_inicio_setup', esperado=gav_bruta, operador_override=operador_nome, apontamento=apontamento, esperado_bruto=True, inicio_rid=inicio_rid)
     # A auditoria definitiva está na mesma transação da baixa. O alerta legado é adicional.
     try:
         salvar_csv({'Data_Hora':datetime.now(FUSO_BR).strftime('%d/%m/%Y %H:%M'), 'Armario':gav['Armario'], 'Maquina':gav['Posicao'],'Ordem_Retirada':op,'Item':gav['Item'],'Rebolo':gav['Rebolo'],'Preparador':operador_nome},ARQUIVO_ALERTAS)
@@ -4261,6 +4327,49 @@ def salvar_csv(dados, arquivo):
         pass
     df_novo = pd.DataFrame([dados])
     salvar_tabela(df_novo, arquivo, modo="append")
+
+def _inicio_setup_estado_real(maquina):
+    tab = _quote_identifier(ARQUIVO_DADOS)
+    r = turso_request(f'SELECT rowid, Status FROM {tab} WHERE Maquina=? ORDER BY rowid DESC LIMIT 1', [maquina], True)
+    rows = r.get('rows', [])
+    return (int(_turso_decode(rows[0][0])), str(_turso_decode(rows[0][1]) or '')) if rows else (0, '')
+
+
+def _inicio_setup_sem_baixa(apontamento, inicio_rid):
+    # Guia não baixa OP; histórico e estado atual são confirmados juntos.
+    cache = _runtime_db_cache()
+    with cache['lock']:
+        trava = cache.setdefault('eco_setup_schema_lock', threading.RLock())
+    with trava:
+        if not cache.get('eco_setup_recebido_ok'):
+            turso_request('CREATE TABLE IF NOT EXISTS otec_v3_inicio_recibo (id TEXT PRIMARY KEY)', want_rows=False)
+            cache['eco_setup_recebido_ok'] = True
+    _garantir_estado_maquinas()
+    _v2_instalar()
+    tab = _quote_identifier(ARQUIVO_DADOS)
+    token = uuid.uuid4().hex
+    recibo = 'SELECT 1 FROM otec_v3_inicio_recibo WHERE id=?'
+    vals = [apontamento.get(c, '') for c in _V2_COLS]
+    vals[3] = _agendamento_unico_status(vals[3])
+    guarda = f'EXISTS ({recibo})'
+    # O recibo é inserido somente se o apontamento anterior continua o mesmo.
+    # INSERT simples (não IGNORE): uma repetição do mesmo token jamais grava duas vezes.
+    comandos = [
+        (f'INSERT INTO otec_v3_inicio_recibo(id) SELECT ? WHERE COALESCE((SELECT MAX(rowid) FROM {tab} WHERE Maquina=?),0)=?', [token, apontamento['Maquina'], inicio_rid]),
+        (f'INSERT INTO {tab} (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE {guarda} AND changes()=1', vals+[token]),
+        (f'INSERT INTO "__estado_maquinas" (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE {guarda} AND changes()=1 ON CONFLICT(Maquina) DO UPDATE SET Setor=excluded.Setor,Operador=excluded.Operador,Status=excluded.Status,Hora=excluded.Hora', vals+[token]),
+    ]
+    steps = [_stmt_batch('BEGIN IMMEDIATE')]
+    for sql,args in comandos:
+        steps.append(_stmt_batch(sql,args,condition={'type':'ok','step':len(steps)-1}))
+    steps.append(_stmt_batch('COMMIT',condition={'type':'ok','step':len(steps)-1}))
+    steps.append(_stmt_batch('ROLLBACK',condition={'type':'or','conds':[{'type':'error','step':i} for i in range(len(steps))]}))
+    resultado = _turso_batch_confirmavel(steps, recibo, [token])
+    if resultado is not None and int((resultado['step_results'][1] or {}).get('affected_row_count',0)) != 1:
+        if not turso_request(recibo,[token],True).get('rows'):
+            raise RuntimeError('A programação mudou em outro dispositivo. Atualize a máquina.')
+    _invalidar_cache_turso(ARQUIVO_DADOS)
+
 
 def ordenar_maquinas(lista_maquinas):
     def natural_sort_key(s): return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
@@ -5504,14 +5613,24 @@ def painel_controle_maquina(maq_id, setor):
                         apontamento={"Setor":setor,"Maquina":f"{setor} {maq_id}","Operador":st.session_state['operador'],"Status":st_andamento,"Hora":hora_br_str}
                         baixou=False
                         try:
+                            inicio_rid, estado_real = _inicio_setup_estado_real(apontamento['Maquina'])
+                            if _classificar_preparacao_home(estado_real) == 'ativa':
+                                _invalidar_cache_turso(ARQUIVO_DADOS)
+                                _usi_aviso_escuro('Esta máquina já está em preparação. Nenhum novo apontamento foi criado. Reabra a máquina para conferir.', tipo='warning')
+                                return
+                            # Não sobrescreva uma programação alterada depois que a tela foi aberta.
+                            if info_atual and str(info_atual.get('Status','')) != _normalizar_status_operacional_atual(estado_real):
+                                _invalidar_cache_turso(ARQUIVO_DADOS)
+                                _usi_aviso_escuro('A programação foi atualizada. Reabra a máquina antes de iniciar.', tipo='warning')
+                                return
                             if not is_guia and nova_ordem_limpa:
-                                baixou=dar_baixa_armario(nova_ordem_limpa,nome_final,maq_id=maq_id,setor=setor,apontamento=apontamento)
+                                baixou=dar_baixa_armario(nova_ordem_limpa,nome_final,maq_id=maq_id,setor=setor,apontamento=apontamento,inicio_rid=inicio_rid)
                             if is_haste and not baixou:
                                 _invalidar_cache_turso(ARQUIVO_ARMARIOS)
                                 st.error('A OP da gaveta mudou ou não está disponível. Confira a gaveta e reabra a máquina antes de iniciar Haste.')
                                 return
                             if not baixou:
-                                salvar_csv(apontamento,ARQUIVO_DADOS)
+                                _inicio_setup_sem_baixa(apontamento,inicio_rid)
                         except Exception as exc:
                             _invalidar_cache_turso(ARQUIVO_ARMARIOS)
                             _invalidar_cache_turso(ARQUIVO_DADOS)
