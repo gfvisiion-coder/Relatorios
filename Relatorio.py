@@ -1,3 +1,4 @@
+# OTEC — versão econômica: cache compartilhado, consultas indexadas e snapshots compactos.
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -10,6 +11,7 @@ import math
 import unicodedata
 import uuid
 import threading
+import copy
 import json
 import base64
 import hmac
@@ -107,7 +109,7 @@ def _reset_http_session():
         pass
 
 
-def _post_turso(payload, timeout=30, retry_safe=False):
+def _post_turso_raw(payload, timeout=30, retry_safe=False):
     """POST no Turso com recuperação de conexão para leituras seguras.
 
     Escritas não são repetidas automaticamente para evitar INSERT/UPDATE duplicado
@@ -170,6 +172,54 @@ def _runtime_db_cache():
         "db_error": None,
         "db_error_at": 0.0,
     }
+
+
+def _post_turso(payload, timeout=30, retry_safe=False):
+    # Invalida somente caches econômicos; nenhuma escrita é cacheada.
+    escrita = any(
+        r.get('type') == 'batch' or
+        (r.get('type') == 'execute' and not str(r.get('stmt',{}).get('sql','')).lstrip().upper().startswith(('SELECT','PRAGMA','EXPLAIN','WITH RECURSIVE IDS(','WITH MAQUINAS(')))
+        for r in payload.get('requests',[])
+    )
+    if escrita:
+        _eco_invalidar()
+    try:
+        return _post_turso_raw(payload, timeout, retry_safe)
+    finally:
+        if escrita: _eco_invalidar()
+
+
+def _eco_invalidar():
+    cache = _runtime_db_cache()
+    with cache['lock']:
+        cache['eco_geracao'] = cache.get('eco_geracao',0)+1
+        cache.setdefault('eco_leituras',{}).clear()
+
+
+def _eco_cache(chave, ttl, carregar, analitico=False):
+    # Single-flight por processo: várias sessões não repetem a mesma consulta.
+    cache = _runtime_db_cache()
+    with cache['lock']:
+        trava = cache.setdefault('eco_lock',threading.RLock())
+    with trava:
+        with cache['lock']:
+            nome_cache='eco_analiticos' if analitico else 'eco_leituras'
+            itens = cache.setdefault(nome_cache,{})
+            geracao = cache.get('eco_geracao',0)
+            item = itens.get(chave)
+            if item and time.monotonic()-item[0] < ttl:
+                return copy.deepcopy(item[1])
+        valor = carregar()
+        with cache['lock']:
+            if geracao == cache.get('eco_geracao',0):
+                itens = cache.setdefault(nome_cache,{})
+                if len(itens)>=128: itens.pop(next(iter(itens)))
+                itens[chave] = (time.monotonic(),copy.deepcopy(valor))
+        return valor
+
+
+def _eco_select(sql,args=None,ttl=15):
+    return _eco_cache(('sql',sql,tuple(args or [])),ttl,lambda:_v2_select(sql,args))
 
 
 def _registrar_erro_turso(exc):
@@ -394,13 +444,13 @@ def _table_ttl(nome_tabela):
     return {
         "banco_cnc.csv": 120.0,
         "ultimo_fechamento.csv": 60.0,
-        "historico_relatorios.csv": 30.0,
-        "historico_eventos.csv": 30.0,
+        "historico_relatorios.csv": 180.0,
+        "historico_eventos.csv": 180.0,
         "banco_equipe.csv": 10.0,
-        "banco_armarios.csv": 5.0,
+        "banco_armarios.csv": 8.0,
         "alertas_preset.csv": 3.0,
         "historico_devolucoes.csv": 10.0,
-        "banco_operacao.csv": 3.0,
+        "banco_operacao.csv": 30.0,
     }.get(str(nome_tabela), 10.0)
 
 
@@ -505,6 +555,7 @@ def inserir_dataframe(df, nome_tabela):
     eh_operacao = nome_tabela == globals().get("ARQUIVO_DADOS", "banco_operacao.csv")
     if eh_operacao:
         _garantir_estado_maquinas()
+        _v2_instalar(forcar=True) if not _runtime_db_cache().get("v2_trigger_ok") else _v2_instalar()
     lote_tam = 50 if eh_operacao else 100
     for inicio in range(0, len(rows), lote_tam):
         lote = rows[inicio:inicio + lote_tam]
@@ -528,6 +579,14 @@ def inserir_dataframe(df, nome_tabela):
 
 
 def _carregar_tabela_bruta(nome_tabela):
+    cache = _runtime_db_cache()
+    with cache["lock"]:
+        trava = cache.setdefault("eco_table_lock",threading.RLock())
+    with trava:
+        return _carregar_tabela_bruta_impl(nome_tabela)
+
+
+def _carregar_tabela_bruta_impl(nome_tabela):
     cache = _runtime_db_cache()
     agora = time.monotonic()
     ttl = _table_ttl(nome_tabela)
@@ -568,12 +627,20 @@ def _carregar_tabela_bruta(nome_tabela):
 
 
 def _carregar_ultimos_apontamentos():
+    cache=_runtime_db_cache()
+    with cache['lock']:
+        trava=cache.setdefault('eco_latest_lock',threading.RLock())
+    with trava:
+        return _carregar_ultimos_apontamentos_impl()
+
+
+def _carregar_ultimos_apontamentos_impl():
     cache = _runtime_db_cache()
     agora = time.monotonic()
 
     with cache["lock"]:
         item = cache.get("latest")
-        if item and agora - item[0] < 2.0:
+        if item and agora - item[0] < 8.0:
             return item[1].copy()
 
     try:
@@ -708,6 +775,7 @@ def _turso_batch_atomico(steps, timeout=30):
     if erros:
         msg = erros[0].get("message", erros[0]) if isinstance(erros[0], dict) else erros[0]
         raise RuntimeError(f"Erro SQL Turso em transação: {msg}")
+    return batch_result
 
 
 def _stmt_batch(sql, args=None, condition=None):
@@ -2508,51 +2576,81 @@ _ARMARIO_COLUNAS_SQL = [
 
 
 def _garantir_tabelas_backup_armarios_sql():
-    """Garante backup/histórico sem transportar o armário inteiro ao Python."""
-    defs_arm = ", ".join(
-        f"{_quote_identifier(c)} TEXT"
-        for c in _ARMARIO_COLUNAS_SQL
-    )
+    cache=_runtime_db_cache()
+    with cache['lock']:
+        trava=cache.setdefault('eco_schema_lock',threading.RLock())
+    with trava:
+        if cache.get('eco_backup_ok'): return
+        turso_request("""CREATE TABLE IF NOT EXISTS otec_v3_snapshots (
+            snapshot_id TEXT PRIMARY KEY, data TEXT, origem TEXT, operador TEXT,
+            linhas INTEGER NOT NULL, ocupadas INTEGER NOT NULL, dados TEXT NOT NULL)""",want_rows=False)
+        if tabela_existe(ARQUIVO_ARMARIOS_HISTORICO):
+            turso_request(f'CREATE INDEX IF NOT EXISTS idx_otec_snap_legacy ON {_quote_identifier(ARQUIVO_ARMARIOS_HISTORICO)} ("Snapshot_Id")',want_rows=False,timeout=120)
+        cache['eco_backup_ok']=True
 
-    if not tabela_existe(ARQUIVO_ARMARIOS_BACKUP):
-        turso_request(
-            f"CREATE TABLE IF NOT EXISTS "
-            f"{_quote_identifier(ARQUIVO_ARMARIOS_BACKUP)} "
-            f"({defs_arm})",
-            want_rows=False
-        )
-        _marcar_tabela_existe(ARQUIVO_ARMARIOS_BACKUP, True)
 
-    if not tabela_existe(ARQUIVO_ARMARIOS_HISTORICO):
-        defs_hist = (
-            '"Snapshot_Id" TEXT, '
-            '"Snapshot_Data" TEXT, '
-            '"Snapshot_Origem" TEXT, '
-            '"Snapshot_Operador" TEXT, '
-            + defs_arm
-        )
-        turso_request(
-            f"CREATE TABLE IF NOT EXISTS "
-            f"{_quote_identifier(ARQUIVO_ARMARIOS_HISTORICO)} "
-            f"({defs_hist})",
-            want_rows=False
-        )
-        _marcar_tabela_existe(ARQUIVO_ARMARIOS_HISTORICO, True)
+def _eco_snapshot_stmt(snapshot_id,data,origem,operador,where=None,where_args=None):
+    # Um registro JSON contém a fotografia completa, em vez de N linhas.
+    tab=_quote_identifier(ARQUIVO_ARMARIOS)
+    obj=','.join("'"+c+"',COALESCE(CAST("+_quote_identifier(c)+" AS TEXT),'')" for c in _ARMARIO_COLUNAS_SQL)
+    sql=f"""INSERT INTO otec_v3_snapshots(snapshot_id,data,origem,operador,linhas,ocupadas,dados)
+       SELECT ?,?,?,?,COUNT(*),COALESCE(SUM(CASE WHEN TRIM(COALESCE(Ordem,''))<>'' OR TRIM(COALESCE(Item,''))<>'' OR UPPER(TRIM(COALESCE(Status,'')))<>'VAZIO' THEN 1 ELSE 0 END),0),json_group_array(json_object({obj})) FROM {tab}"""
+    if where:
+        sql+=f' HAVING EXISTS (SELECT 1 FROM {tab} WHERE {where})'
+    else: sql+=' HAVING COUNT(*)>0'
+    return sql,[snapshot_id,data,str(origem),operador]+list(where_args or [])
+
+
+def _eco_backup_atual(fresh=False):
+    _garantir_tabelas_backup_armarios_sql()
+    query='SELECT dados FROM otec_v3_snapshots ORDER BY snapshot_id DESC LIMIT 1'
+    df=_v2_select(query) if fresh else _eco_select(query,ttl=30)
+    if not df.empty:
+        return _normalizar_armarios_df(pd.DataFrame(json.loads(df.iloc[0,0])))
+    if tabela_existe(ARQUIVO_ARMARIOS_BACKUP):
+        df=_v2_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS_BACKUP)}') if fresh else carregar_tabela(ARQUIVO_ARMARIOS_BACKUP,dtype=str)
+        return _normalizar_armarios_df(df)
+    return pd.DataFrame(columns=_ARMARIO_COLUNAS_SQL)
+
+
+def _eco_snapshot_lista(antes=None, limite=30):
+    _garantir_tabelas_backup_armarios_sql()
+    antes=antes or '99999999'; limite=max(1,min(int(limite),100))
+    novos=_eco_select('SELECT snapshot_id AS Snapshot_Id,data AS Snapshot_Data,origem AS Snapshot_Origem,operador AS Snapshot_Operador,linhas AS Linhas FROM otec_v3_snapshots WHERE snapshot_id<? ORDER BY snapshot_id DESC LIMIT ?', [antes,limite],ttl=30)
+    if len(novos)<limite and tabela_existe(ARQUIVO_ARMARIOS_HISTORICO):
+        tab=_quote_identifier(ARQUIVO_ARMARIOS_HISTORICO)
+        # Percorre somente os IDs necessários, com busca indexada por ID.
+        sql=f"""WITH RECURSIVE ids(id,n) AS (
+          SELECT (SELECT MAX(Snapshot_Id) FROM {tab} WHERE Snapshot_Id<?),1
+          UNION ALL SELECT (SELECT MAX(Snapshot_Id) FROM {tab} WHERE Snapshot_Id<ids.id),n+1 FROM ids WHERE id IS NOT NULL AND n<?)
+          SELECT id AS Snapshot_Id,
+          (SELECT Snapshot_Data FROM {tab} WHERE Snapshot_Id=ids.id LIMIT 1) AS Snapshot_Data,
+          (SELECT Snapshot_Origem FROM {tab} WHERE Snapshot_Id=ids.id LIMIT 1) AS Snapshot_Origem,
+          (SELECT Snapshot_Operador FROM {tab} WHERE Snapshot_Id=ids.id LIMIT 1) AS Snapshot_Operador,
+          (SELECT COUNT(*) FROM {tab} WHERE Snapshot_Id=ids.id) AS Linhas FROM ids WHERE id IS NOT NULL"""
+        antigos=_eco_select(sql,[antes,limite],ttl=120)
+        novos=pd.concat([novos,antigos],ignore_index=True)
+    return novos.sort_values('Snapshot_Id',ascending=False).head(limite) if not novos.empty else novos
+
+
+def _eco_snapshot_ler(snap):
+    df=_v2_select('SELECT dados FROM otec_v3_snapshots WHERE snapshot_id=?',[str(snap)])
+    if not df.empty: return _normalizar_armarios_df(pd.DataFrame(json.loads(df.iloc[0,0])))
+    if tabela_existe(ARQUIVO_ARMARIOS_HISTORICO):
+        df=_v2_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS_HISTORICO)} WHERE Snapshot_Id=?',[str(snap)])
+        if not df.empty: return _normalizar_armarios_df(df[_ARMARIO_COLUNAS_SQL])
+    raise RuntimeError('Snapshot não localizado.')
 
 
 def _atualizar_gaveta_armario_rapido(
     armario,
     posicao,
     campos,
-    origem="alteracao_gaveta"
+    origem="alteracao_gaveta", esperado=None, operador_override=None, apontamento=None
 ):
-    """Atualiza somente uma gaveta, mantendo backup + histórico completos.
+    """Atualiza uma gaveta, com fotografia JSON e auditoria na mesma transação.
 
-    A diferença para o método antigo é importante:
-    - o backup é copiado DENTRO do próprio Turso;
-    - o histórico é copiado DENTRO do próprio Turso;
-    - somente a gaveta alterada recebe UPDATE;
-    - tudo ocorre na MESMA transação.
+    O snapshot ocupa uma linha; os históricos antigos continuam disponíveis.
 
     Assim continuamos com restauração completa, mas sem reconstruir
     banco_armarios.csv inteiro a cada bipagem.
@@ -2585,11 +2683,19 @@ def _atualizar_gaveta_armario_rapido(
         raise RuntimeError(f"Posição inválida: {posicao}") from exc
 
     _garantir_tabelas_backup_armarios_sql()
+    _v2_instalar()
+    if apontamento:
+        if not tabela_existe(ARQUIVO_DADOS):
+            criar_tabela_dataframe(pd.DataFrame([apontamento]), ARQUIVO_DADOS)
+            _v2_instalar(forcar=True)
+        _garantir_estado_maquinas()
+        apontamento = dict(apontamento)
+        apontamento['Status'] = _agendamento_unico_status(apontamento['Status'])
 
     snapshot_id = datetime.now(FUSO_BR).strftime("%Y%m%d_%H%M%S_%f")
     snapshot_data = datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M:%S")
     operador = str(
-        st.session_state.get("operador", "SISTEMA") or "SISTEMA"
+        operador_override or st.session_state.get("operador", "SISTEMA") or "SISTEMA"
     )
 
     cols_q = ", ".join(
@@ -2607,80 +2713,61 @@ def _atualizar_gaveta_armario_rapido(
         f"{_quote_identifier(col)}=?"
         for col in campos.keys()
     )
-    update_args = list(campos.values()) + [armario, pos_num]
+    where = '"Armario"=? AND CAST("Posicao" AS INTEGER)=?'
+    where += f' AND (SELECT COUNT(*) FROM {_quote_identifier(ARQUIVO_ARMARIOS)} WHERE "Armario"=? AND CAST("Posicao" AS INTEGER)=?)=1'
+    where_args = [armario,pos_num,armario,pos_num]
+    if esperado is not None:
+        for col in ('Ordem','Item','Status','Rebolo','Observacao','Data_Hora'):
+            where += f' AND COALESCE(CAST({_quote_identifier(col)} AS TEXT),\'\')=?'
+            where_args.append(str(esperado.get(col,'') or ''))
+    update_args = list(campos.values()) + where_args
+    def novo(col):
+        return '?' if col in campos else _quote_identifier(col)
+    depois_cols=['Ordem','Item','Rebolo','Status','Observacao']
+    depois_args=[campos[c] for c in depois_cols if c in campos]
+    audit_sql = f'''INSERT INTO otec_v2_gavetas(instante,armario,posicao,operador,origem,op_antes,item_antes,rebolo_antes,status_antes,obs_antes,op_depois,item_depois,rebolo_depois,status_depois,obs_depois)
+        SELECT {_V2_CLOCK},"Armario","Posicao",?,?,"Ordem","Item","Rebolo","Status","Observacao",{','.join(novo(c) for c in depois_cols)} FROM {_quote_identifier(ARQUIVO_ARMARIOS)} WHERE {where}'''
 
     tabela_arm = _quote_identifier(ARQUIVO_ARMARIOS)
     tabela_bkp = _quote_identifier(ARQUIVO_ARMARIOS_BACKUP)
     tabela_hist = _quote_identifier(ARQUIVO_ARMARIOS_HISTORICO)
 
+    snapshot_sql,snapshot_args=_eco_snapshot_stmt(snapshot_id,snapshot_data,origem,operador,where,where_args)
     steps = [
         _stmt_batch("BEGIN IMMEDIATE"),
-        _stmt_batch(
-            f"DELETE FROM {tabela_bkp}",
-            condition={"type": "ok", "step": 0},
-        ),
-        _stmt_batch(
-            f"INSERT INTO {tabela_bkp} ({cols_q}) "
-            f"SELECT {cols_q} FROM {tabela_arm}",
-            condition={"type": "ok", "step": 1},
-        ),
-        _stmt_batch(
-            f"INSERT INTO {tabela_hist} ({hist_cols_q}) "
-            f"SELECT ?, ?, ?, ?, {cols_q} FROM {tabela_arm}",
-            [
-                snapshot_id,
-                snapshot_data,
-                str(origem),
-                operador,
-            ],
-            condition={"type": "ok", "step": 2},
-        ),
-        _stmt_batch(
-            f"UPDATE {tabela_arm} SET {set_sql} "
-            f"WHERE {_quote_identifier('Armario')}=? "
-            f"AND CAST({_quote_identifier('Posicao')} AS INTEGER)=?",
-            update_args,
-            condition={"type": "ok", "step": 3},
-        ),
-        _stmt_batch(
-            "COMMIT",
-            condition={"type": "ok", "step": 4},
-        ),
-        _stmt_batch(
-            "ROLLBACK",
-            condition={
-                "type": "or",
-                "conds": [
-                    {"type": "error", "step": i}
-                    for i in range(0, 6)
-                ],
-            },
-        ),
+        _stmt_batch(snapshot_sql,snapshot_args,condition={"type":"ok","step":0}),
+        _stmt_batch("SELECT 1",condition={"type":"ok","step":1}),
+        _stmt_batch("SELECT 1",condition={"type":"ok","step":2}),
+        _stmt_batch(audit_sql, [operador,str(origem)]+depois_args+where_args, condition={"type":"ok","step":3}),
+        _stmt_batch(f"UPDATE {tabela_arm} SET {set_sql} WHERE {where}",update_args,condition={"type":"ok","step":4}),
     ]
+    if apontamento:
+        vals=[apontamento.get(c,'') for c in _V2_COLS]
+        op_tab=_quote_identifier(ARQUIVO_DADOS)
+        steps.append(_stmt_batch(f'INSERT INTO {op_tab} (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE changes()=1',vals,condition={'type':'ok','step':5}))
+        steps.append(_stmt_batch('INSERT INTO "__estado_maquinas" (Setor,Maquina,Operador,Status,Hora) SELECT ?,?,?,?,? WHERE changes()=1 ON CONFLICT(Maquina) DO UPDATE SET Setor=excluded.Setor,Operador=excluded.Operador,Status=excluded.Status,Hora=excluded.Hora',vals,condition={'type':'ok','step':6}))
+    steps.append(_stmt_batch('COMMIT',condition={'type':'ok','step':len(steps)-1}))
+    steps.append(_stmt_batch('ROLLBACK',condition={'type':'or','conds':[{'type':'error','step':i} for i in range(len(steps))]}))
 
-    _turso_batch_atomico(steps, timeout=60)
+    resultado = _turso_batch_atomico(steps, timeout=60)
+    alteradas = (resultado.get('step_results') or [None]*6)[5]
+    if not alteradas or int(alteradas.get('affected_row_count',0)) != 1:
+        raise RuntimeError('Gaveta alterada por outro usuário ou posição inválida. Atualize antes de tentar novamente.')
 
     # Só invalida o cache; não precisa reler/regravar a tabela inteira.
     _invalidar_cache_turso(ARQUIVO_ARMARIOS)
     _invalidar_cache_turso(ARQUIVO_ARMARIOS_BACKUP)
     _invalidar_cache_turso(ARQUIVO_ARMARIOS_HISTORICO)
+    if apontamento: _invalidar_cache_turso(ARQUIVO_DADOS)
 
 
 
 def _registrar_snapshot_armarios(df_atual, origem="alteracao"):
-    if df_atual is None or df_atual.empty:
-        return
-    df_atual = _normalizar_armarios_df(df_atual)
-    snapshot_id = datetime.now(FUSO_BR).strftime("%Y%m%d_%H%M%S_%f")
-    data_snapshot = datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M:%S")
-    operador = str(st.session_state.get("operador", "SISTEMA") or "SISTEMA")
-    salvar_tabela(df_atual, ARQUIVO_ARMARIOS_BACKUP, modo="replace")
-    hist = df_atual.copy()
-    hist.insert(0, "Snapshot_Id", snapshot_id)
-    hist.insert(1, "Snapshot_Data", data_snapshot)
-    hist.insert(2, "Snapshot_Origem", str(origem))
-    hist.insert(3, "Snapshot_Operador", operador)
-    salvar_tabela(hist, ARQUIVO_ARMARIOS_HISTORICO, modo="append")
+    if df_atual is None or df_atual.empty: return
+    _garantir_tabelas_backup_armarios_sql()
+    agora=datetime.now(FUSO_BR)
+    sql,args=_eco_snapshot_stmt(agora.strftime('%Y%m%d_%H%M%S_%f'),agora.strftime('%d/%m/%Y %H:%M:%S'),origem,str(st.session_state.get('operador','SISTEMA') or 'SISTEMA'))
+    turso_request(sql,args,False)
 
 
 def _salvar_armarios_protegido(df_novo, origem="alteracao", permitir_esvaziar=False):
@@ -2690,86 +2777,41 @@ def _salvar_armarios_protegido(df_novo, origem="alteracao", permitir_esvaziar=Fa
     if df_novo[["Armario", "Posicao"]].duplicated().any():
         raise RuntimeError("Proteção dos armários: existem posições duplicadas (Armário + Posição).")
 
-    atual_existe = tabela_existe(ARQUIVO_ARMARIOS)
-    df_atual = pd.DataFrame()
-    if atual_existe:
-        df_atual = carregar_tabela(
-            ARQUIVO_ARMARIOS,
-            colunas_padrao=["Armario", "Posicao", "Ordem", "Item", "Status", "Data_Hora", "Observacao", "Rebolo"],
-            dtype=str
-        )
-        df_atual = _normalizar_armarios_df(df_atual)
-        if not df_atual.empty:
-            ocup_ant = _qtd_armarios_ocupados(df_atual)
-            ocup_novo = _qtd_armarios_ocupados(df_novo)
-            if ocup_ant > 0 and ocup_novo == 0 and not permitir_esvaziar:
-                raise RuntimeError(
-                    f"PROTEÇÃO ATIVADA: havia {ocup_ant} gavetas ocupadas e a nova gravação tentaria deixar TODAS vazias. Alteração bloqueada."
-                )
-            if len(df_novo) < max(1, int(len(df_atual) * 0.85)):
-                raise RuntimeError(
-                    f"PROTEÇÃO ATIVADA: a tabela cairia de {len(df_atual)} para {len(df_novo)} posições. Alteração bloqueada."
-                )
-            _registrar_snapshot_armarios(df_atual, origem=origem)
-
-    salvar_tabela(df_novo, ARQUIVO_ARMARIOS, modo="replace")
-
-    try:
-        conferido = carregar_tabela(ARQUIVO_ARMARIOS, dtype=str)
-        conferido = _normalizar_armarios_df(conferido)
-        if len(conferido) != len(df_novo):
-            raise RuntimeError("Quantidade de posições gravadas diferente do esperado.")
-    except Exception as exc:
-        if atual_existe and not df_atual.empty:
-            try:
-                salvar_tabela(df_atual, ARQUIVO_ARMARIOS, modo="replace")
-            except Exception:
-                pass
-        raise RuntimeError(f"Falha ao validar os armários após gravação: {exc}")
+    if not tabela_existe(ARQUIVO_ARMARIOS):
+        salvar_tabela(df_novo,ARQUIVO_ARMARIOS,modo='replace')
+        return
+    _garantir_tabelas_backup_armarios_sql()
+    atual = _normalizar_armarios_df(_v2_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS)}'))
+    if atual.empty: raise RuntimeError('Proteção: banco existente sem gavetas; restauração automática recusada.')
+    if _qtd_armarios_ocupados(atual)>0 and _qtd_armarios_ocupados(df_novo)==0 and not permitir_esvaziar:
+        raise RuntimeError('Proteção: tentativa de esvaziar todos os armários bloqueada.')
+    if len(df_novo)<max(1,int(len(atual)*0.85)):
+        raise RuntimeError('Proteção: redução excessiva da quantidade de posições.')
+    # A restauração é uma ação explícita. Preserva posições novas que não existiam no snapshot.
+    antigas=set(zip(df_novo.Armario,df_novo.Posicao))
+    faltantes=atual[~pd.Series(list(zip(atual.Armario,atual.Posicao)),index=atual.index).isin(antigas)]
+    if not faltantes.empty: df_novo=pd.concat([df_novo,faltantes],ignore_index=True)
+    tab=_quote_identifier(ARQUIVO_ARMARIOS)
+    agora=datetime.now(FUSO_BR)
+    sql,args=_eco_snapshot_stmt(agora.strftime('%Y%m%d_%H%M%S_%f'),agora.strftime('%d/%m/%Y %H:%M:%S'),origem,str(st.session_state.get('operador','SISTEMA') or 'SISTEMA'))
+    cols=','.join(_quote_identifier(c) for c in _ARMARIO_COLUNAS_SQL)
+    campos=','.join("json_extract(value,'$."+c+"')" for c in _ARMARIO_COLUNAS_SQL)
+    dados=json.dumps(df_novo.to_dict('records'),ensure_ascii=False)
+    # Mantém tabela e índices, sem DROP/RENAME. Backup + alteração na mesma transação.
+    _v2_transacao([(sql,args),(f'DELETE FROM {tab}',[]),(f'INSERT INTO {tab} ({cols}) SELECT {campos} FROM json_each(?)',[dados])])
+    _invalidar_cache_turso(ARQUIVO_ARMARIOS)
 
 
 def _info_ultimo_backup_armarios():
-    """Retorna informações do último snapshot salvo antes de uma alteração."""
-    info = {
-        "disponivel": False,
-        "data": "",
-        "operador": "",
-        "origem": "",
-        "ocupadas": 0,
-        "linhas": 0,
-    }
-
+    info={"disponivel":False,"data":"","operador":"","origem":"","ocupadas":0,"linhas":0}
     try:
-        if tabela_existe(ARQUIVO_ARMARIOS_BACKUP):
-            df_bkp = carregar_tabela(ARQUIVO_ARMARIOS_BACKUP, dtype=str)
-            df_bkp = _normalizar_armarios_df(df_bkp)
-            if not df_bkp.empty:
-                info["disponivel"] = True
-                info["ocupadas"] = _qtd_armarios_ocupados(df_bkp)
-                info["linhas"] = len(df_bkp)
-    except Exception:
-        pass
-
-    try:
-        if tabela_existe(ARQUIVO_ARMARIOS_HISTORICO):
-            hist = carregar_tabela(ARQUIVO_ARMARIOS_HISTORICO, dtype=str)
-            if (
-                hist is not None
-                and not hist.empty
-                and "Snapshot_Id" in hist.columns
-            ):
-                hist = hist.copy()
-                ids = hist["Snapshot_Id"].astype(str)
-                ultimo_id = ids.max()
-                ult = hist[ids == ultimo_id]
-                if not ult.empty:
-                    row = ult.iloc[-1]
-                    info["data"] = str(row.get("Snapshot_Data", "") or "")
-                    info["operador"] = str(row.get("Snapshot_Operador", "") or "")
-                    info["origem"] = str(row.get("Snapshot_Origem", "") or "")
-    except Exception:
-        pass
-
+        df_bkp=_eco_backup_atual()
+        if not df_bkp.empty:
+            info.update(disponivel=True,ocupadas=_qtd_armarios_ocupados(df_bkp),linhas=len(df_bkp))
+        lista=_eco_snapshot_lista(limite=1)
+        if not lista.empty:
+            r=lista.iloc[0]; info.update(data=str(r.Snapshot_Data or ''),operador=str(r.Snapshot_Operador or ''),origem=str(r.Snapshot_Origem or ''))
+    except Exception: pass
     return info
 
 
@@ -2804,32 +2846,9 @@ def _criar_backup_manual_armarios():
 
 
 def _restaurar_ultimo_backup_armarios():
-    """Restaura o estado imediatamente anterior à última gravação.
-
-    A própria restauração passa pela camada protegida; portanto o estado
-    atual também é salvo antes de ser substituído.
-    """
-    if not tabela_existe(ARQUIVO_ARMARIOS_BACKUP):
-        raise RuntimeError("Ainda não existe um backup anterior dos armários.")
-
-    df_backup = carregar_tabela(
-        ARQUIVO_ARMARIOS_BACKUP,
-        colunas_padrao=[
-            "Armario", "Posicao", "Ordem", "Item",
-            "Status", "Data_Hora", "Observacao", "Rebolo"
-        ],
-        dtype=str,
-    )
-    df_backup = _normalizar_armarios_df(df_backup)
-
-    if df_backup.empty:
-        raise RuntimeError("O último backup dos armários está vazio e não será restaurado.")
-
-    _salvar_armarios_protegido(
-        df_backup,
-        origem="restauracao_preset_ultimo_estado",
-        permitir_esvaziar=True,
-    )
+    df_backup=_eco_backup_atual(fresh=True)
+    if df_backup.empty: raise RuntimeError('Não existe um backup utilizável.')
+    _salvar_armarios_protegido(df_backup,origem='restauracao_backup',permitir_esvaziar=True)
 
 
 def _read_csv_persistente(filepath, *args, **kwargs):
@@ -2878,10 +2897,8 @@ os.remove = _remove_persistente
 
 # --- FUNÇÕES UTILITÁRIAS ---
 def turno_atual_horario():
-    agora = datetime.now(FUSO_BR).time()
-    if dtime(6, 20) <= agora < dtime(14, 20): return "1° TURNO"
-    elif dtime(14, 20) <= agora < dtime(22, 20): return "2° TURNO"
-    else: return "3° TURNO"
+    return get_turno_logico()[1]
+
 
 def obter_turno_por_horario(hora_str):
     try:
@@ -2955,10 +2972,10 @@ def get_turno_logico(dt=None):
     if dt is None: dt = datetime.now(FUSO_BR)
     t = dt.time()
     d = dt.date()
-    if dtime(6, 20) <= t < dtime(14, 20): return d.strftime("%d/%m/%Y"), "1° TURNO"
-    elif dtime(14, 20) <= t < dtime(22, 20): return d.strftime("%d/%m/%Y"), "2° TURNO"
+    if dtime(6, 30) <= t < dtime(14, 30): return d.strftime("%d/%m/%Y"), "1° TURNO"
+    elif dtime(14, 30) <= t < dtime(22, 30): return d.strftime("%d/%m/%Y"), "2° TURNO"
     else:
-        if t < dtime(6, 20): d -= timedelta(days=1)
+        if t < dtime(6, 30): d -= timedelta(days=1)
         return d.strftime("%d/%m/%Y"), "3° TURNO"
 
 def obter_item_rodando_atual(maq_full):
@@ -3402,7 +3419,7 @@ def _equipe_do_turno(turno):
 
 
 def gerar_textos_fechamento(data_alvo, df_completo, turno_alvo=None):
-    setup_mask = df_completo['Status'].str.match(r'^(?i)(PREPARAÇÃO|PREPARACAO|SEQUÊNCIA|SEQUENCIA|AGUARDANDO|PREPARANDO)') if not df_completo.empty else pd.Series(dtype=bool)
+    setup_mask = df_completo['Status'].str.match(r'(?i)^(PREPARAÇÃO|PREPARACAO|SEQUÊNCIA|SEQUENCIA|AGUARDANDO|PREPARANDO)') if not df_completo.empty else pd.Series(dtype=bool)
     maquinas_com_setup = df_completo[setup_mask]['Maquina'].unique() if not df_completo.empty else []
 
     texto_padrao = f"*PLANTA AFIACAO E RETIFICA {data_alvo}*\n\n"
@@ -3463,99 +3480,20 @@ def gerar_textos_fechamento(data_alvo, df_completo, turno_alvo=None):
     return texto_padrao, texto_tempos
 
 def executar_fechamento_silencioso(data_alvo, turno_alvo):
-    df_completo = pd.read_csv(ARQUIVO_DADOS) if os.path.exists(ARQUIVO_DADOS) else pd.DataFrame(columns=["Setor", "Maquina", "Operador", "Status", "Hora"])
-    texto_padrao, texto_tempos = gerar_textos_fechamento(data_alvo, df_completo, turno_alvo)
-    
-    novo_hist = pd.DataFrame([{"Data": data_alvo, "Turno": turno_alvo, "Relatorio_Padrao": texto_padrao, "Relatorio_Tempos": texto_tempos}])
-    # Histórico é append-only: não baixa e regrava tudo a cada fechamento.
-    salvar_tabela(novo_hist, ARQUIVO_HISTORICO, modo="append")
-    
-    if not df_completo.empty:
-        df_eventos = df_completo.copy()
-        df_eventos['Data_Registro'] = data_alvo
-        df_eventos['Turno_Registro'] = turno_alvo
-        # Eventos também são append-only.
-        salvar_tabela(df_eventos, ARQUIVO_HISTORICO_EVENTOS, modo="append")
-    
-    df_novo = []
-    for maq in df_completo['Maquina'].unique():
-        df_maq = df_completo[df_completo['Maquina'] == maq]
-        is_power_down = "Queda de Energia" in str(df_maq.iloc[-1]['Status'])
-        last_prod_idx = -1
-        for idx in df_maq.index:
-            if "PRODUZINDO" in str(df_maq.loc[idx, 'Status']).upper(): last_prod_idx = idx
-        
-        if last_prod_idx != -1:
-            df_recorte = df_maq.loc[last_prod_idx+1:].copy()
-            if df_recorte.empty: df_recorte = df_maq.iloc[-1:].copy()
-        else: 
-            df_recorte = df_maq.copy()
-        
-        if not is_power_down:
-            df_recorte = df_recorte[~df_recorte['Status'].str.contains("Queda de Energia", case=False, na=False)]
-            df_recorte['Status'] = df_recorte['Status'].astype(str).str.replace(" [Energia Restaurada]", "", regex=False)
-            if df_recorte.empty:
-                last_row = df_maq.iloc[-1:].copy()
-                last_row['Status'] = last_row['Status'].astype(str).str.replace(" [Energia Restaurada]", "", regex=False)
-                df_recorte = last_row
-        df_novo.append(df_recorte)
-    
-    if df_novo:
-        pd.concat(df_novo).to_csv(ARQUIVO_DADOS, index=False)
-    else:
-        pd.DataFrame(
-            columns=["Setor", "Maquina", "Operador", "Status", "Hora"]
-        ).to_csv(ARQUIVO_DADOS, index=False)
+    # Fechamento definitivo somente após o limite oficial; sem apagar dados.
+    _v2_atualizar_turnos()
+
 
     # Equipe/Ausências permanece cadastrada até remoção manual.
 
 def checar_e_auto_encerrar():
-    curr_d, curr_t = get_turno_logico()
-    if not os.path.exists(ARQUIVO_FECHAMENTO):
-        pd.DataFrame([{"Data": curr_d, "Turno": curr_t}]).to_csv(ARQUIVO_FECHAMENTO, index=False)
-        return
-    try:
-        df_fechamento = pd.read_csv(ARQUIVO_FECHAMENTO)
-        last_d = str(df_fechamento.iloc[0]['Data'])
-        last_t = str(df_fechamento.iloc[0]['Turno'])
-    except:
-        pd.DataFrame([{"Data": curr_d, "Turno": curr_t}]).to_csv(ARQUIVO_FECHAMENTO, index=False)
-        return
-    if last_d != curr_d or last_t != curr_t:
-        executar_fechamento_silencioso(last_d, last_t)
-        pd.DataFrame([{"Data": curr_d, "Turno": curr_t}]).to_csv(ARQUIVO_FECHAMENTO, index=False)
+    _v2_atualizar_turnos()
+
 
 def verificar_virada_turno():
-    df = _carregar_ultimos_apontamentos().copy()
-    if df.empty:
-        return
-    turno_real = turno_atual_horario()
-    hora_corte = "06:20" if turno_real == "1° TURNO" else ("14:20" if turno_real == "2° TURNO" else "22:20")
-    novas_linhas = []
-    for _, ultimo_registro in df.iterrows():
-        maq = ultimo_registro['Maquina']
-        st_atual = str(ultimo_registro['Status'])
-        st_upper = st_atual.upper()
-        hora_registro = str(ultimo_registro['Hora'])
-        
-        is_setup = st_upper.startswith("PREPARAÇÃO") or st_upper.startswith("PREPARACAO") or st_upper.startswith("PREPARANDO") or st_upper.startswith("SEQUÊNCIA") or st_upper.startswith("SEQUENCIA")
-        
-        tem_agendamento_futuro = "[AGENDADO:" in st_upper or "AGENDADA PARA" in st_upper
-        
-        if is_setup and not tem_agendamento_futuro:
-            mins_passados = diff_mins(hora_registro, datetime.now(FUSO_BR).strftime("%H:%M"))
-            if mins_passados > 0: 
-                precisa_cortar = (turno_real == "1° TURNO" and diff_mins(hora_registro, "06:20") > 0 and diff_mins("06:20", hora_registro) > 12*60) or \
-                               (turno_real == "2° TURNO" and diff_mins(hora_registro, "14:20") > 0 and diff_mins(hora_registro, "14:20") < 8*60) or \
-                               (turno_real == "3° TURNO" and diff_mins(hora_registro, "22:20") > 0 and diff_mins(hora_registro, "22:20") < 8*60)
-                if precisa_cortar:
-                    tags = extrair_tags_producao(st_atual)
-                    st_tipo_limpo = st_atual.split("[")[0].strip()
-                    novo_st = f"AGUARDANDO PREPARADOR - {st_tipo_limpo} [Corte de Turno] {tags}".strip()
-                    novas_linhas.append({"Setor": ultimo_registro['Setor'], "Maquina": maq, "Operador": "SISTEMA", "Status": novo_st, "Hora": hora_corte})
-    if novas_linhas:
-        # Apenas acrescenta os novos eventos; não regrava todo o histórico.
-        salvar_tabela(pd.DataFrame(novas_linhas), ARQUIVO_DADOS, modo="append")
+    # A troca de turno não muda o estado real das máquinas nem encerra setups.
+    return
+
 
 def registrar_queda_energia(setor):
     lista_maquinas = TODAS_AFC if setor == "AFC" else TODAS_RTF
@@ -3660,122 +3598,16 @@ def inicializar_armarios():
                     antigo = antigo.iloc[0]
                 for col in ["Ordem", "Item", "Status", "Data_Hora", "Observacao", "Rebolo"]:
                     novo.at[idx, col] = str(antigo.get(col, "") or "")
-        _salvar_armarios_protegido(novo, origem="migracao_estrutura")
+        tabela = _quote_identifier(ARQUIVO_ARMARIOS)
+        for _, linha in esperado.iterrows():
+            if (linha['Armario'],linha['Posicao']) in chaves_atual: continue
+            cols = ','.join(_quote_identifier(c) for c in _ARMARIO_COLUNAS_SQL)
+            turso_request(f'INSERT INTO {tabela} ({cols}) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM {tabela} WHERE Armario=? AND CAST(Posicao AS INTEGER)=?)', [linha[c] for c in _ARMARIO_COLUNAS_SQL]+[linha['Armario'],int(linha['Posicao'])],False)
+        _invalidar_cache_turso(ARQUIVO_ARMARIOS)
 
 def exibir_alertas_preset():
-    if st.session_state.get('perfil') not in ['preset', 'adm']:
-        return
+    _v2_painel_preset()
 
-    try:
-        alertas_existem = os.path.exists(ARQUIVO_ALERTAS)
-    except Exception as exc:
-        _registrar_erro_turso(exc)
-        alertas_existem = False
-
-    if alertas_existem:
-        # O alerta é informativo; uma oscilação de rede nunca deve derrubar
-        # a tela inteira de Armários. Leituras do Turso já tentam novamente,
-        # e aqui há uma última proteção para manter a página funcionando.
-        try:
-            df_alertas_toast = pd.read_csv(ARQUIVO_ALERTAS)
-        except Exception as exc:
-            df_alertas_toast = pd.DataFrame()
-            chave_erro = "_toast_turso_alertas_indisponivel"
-            if not st.session_state.get(chave_erro):
-                st.session_state[chave_erro] = True
-                st.toast(
-                    "Conexão com o Turso oscilou. Os armários continuam disponíveis; "
-                    "o alerta de retirada será tentado novamente na próxima atualização.",
-                    icon="⚠️",
-                )
-        else:
-            st.session_state.pop("_toast_turso_alertas_indisponivel", None)
-
-        if not df_alertas_toast.empty:
-            ultimo_alerta = df_alertas_toast.iloc[-1]
-            if 'ultimo_alerta_visto' not in st.session_state or st.session_state['ultimo_alerta_visto'] != str(ultimo_alerta.to_dict()):
-                st.session_state['ultimo_alerta_visto'] = str(ultimo_alerta.to_dict())
-                nome_prep = ultimo_alerta.get('Preparador', 'SISTEMA')
-                st.toast(f"Retirada! {nome_prep} pegou a OP {ultimo_alerta['Ordem_Retirada']} da MAQ {ultimo_alerta['Maquina']}!", icon="🔔")
-
-    agora_dt = datetime.now(FUSO_BR)
-    alertas_urgentes = []
-    if os.path.exists(ARQUIVO_DADOS) and os.path.exists(ARQUIVO_ARMARIOS):
-        try:
-            df_dados = _carregar_ultimos_apontamentos().copy()
-            df_arm = pd.read_csv(ARQUIVO_ARMARIOS, dtype={'Posicao': str, 'Status': str, 'Armario': str})
-            
-            for _, row in df_dados.iterrows():
-                st_raw = str(row['Status'])
-                maq_id_full = str(row['Maquina']) 
-                
-                if "[AGENDADO:" in st_raw or "AGENDADA PARA" in st_raw:
-                    hora_alvo = ""
-                    if "AGENDADA PARA" in st_raw:
-                        try: hora_alvo = st_raw.split("AGENDADA PARA")[1].strip()
-                        except: pass
-                    elif "[AGENDADO:" in st_raw:
-                        try: hora_alvo = st_raw.split("[AGENDADO:")[1].split("]")[0].strip()
-                        except: pass
-                        
-                    if hora_alvo:
-                        m_hora = re.search(r'(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)', str(hora_alvo))
-                        if not m_hora:
-                            continue
-                        hora_alvo = m_hora.group(0)
-                        try:
-                            h_alvo_dt = datetime.strptime(hora_alvo, "%H:%M").replace(
-                                year=agora_dt.year, month=agora_dt.month, day=agora_dt.day, tzinfo=FUSO_BR
-                            )
-                        except (ValueError, TypeError):
-                            continue
-                        if h_alvo_dt < agora_dt and (agora_dt - h_alvo_dt).total_seconds() > 12 * 3600:
-                            h_alvo_dt += timedelta(days=1)
-                        elif h_alvo_dt > agora_dt and (h_alvo_dt - agora_dt).total_seconds() > 12 * 3600:
-                            h_alvo_dt -= timedelta(days=1)
-
-                        delta_mins = int((h_alvo_dt - agora_dt).total_seconds() / 60)
-
-                        if -120 <= delta_mins <= 180:
-                            setor_maq = maq_id_full.split(" ")[0]
-                            maq_num_only = maq_id_full.split(" ")[1]
-                            gaveta_num = maq_num_only.split("-")[0]
-                            
-                            filtro_armario = "Afiadoras" if setor_maq == "AFC" else "Retíficas"
-                            
-                            gaveta_row = df_arm[
-                                (df_arm['Posicao'] == str(gaveta_num)) & 
-                                (df_arm['Armario'].str.contains(filtro_armario, case=False, na=False))
-                            ]
-                            
-                            is_vazio = True
-                            if not gaveta_row.empty:
-                                if str(gaveta_row.iloc[0]['Status']).strip().upper() != 'VAZIO':
-                                    is_vazio = False
-                            
-                            if is_vazio:
-                                alertas_urgentes.append({
-                                    'maquina': maq_id_full, 
-                                    'gaveta': f"{gaveta_num} ({setor_maq})", 
-                                    'hora': hora_alvo, 
-                                    'delta': delta_mins
-                                })
-        except: pass
-        
-    if alertas_urgentes:
-        html_alertas = "<div class='alerta-pisca'>"
-        html_alertas += "<h4 style='margin-top:0; color:#fca5a5;'>🚨 ALERTA DE GAVETA VAZIA / PREPARAÇÃO IMINENTE</h4>"
-        for alerta in sorted(alertas_urgentes, key=lambda x: x['delta']):
-            if alerta['delta'] > 0:
-                tempo_txt = f"falta(m) {alerta['delta']} min para a parada"
-            elif alerta['delta'] == 0:
-                tempo_txt = "é agora (neste momento)"
-            else:
-                tempo_txt = f"atrasado há {abs(alerta['delta'])} min"
-                
-            html_alertas += f"<p style='color:#fee2e2; margin-bottom:5px; font-size:15px;'>• Máquina <b>{alerta['maquina']}</b> (Gaveta {alerta['gaveta']}) agendada para <b>{alerta['hora']}</b> — <i>{tempo_txt}</i> -> <b style='color:#ff4444;'>GAVETA VAZIA!</b></p>"
-        html_alertas += "</div>"
-        st.markdown(html_alertas, unsafe_allow_html=True)
 
 def exibir_alertas_preparador():
     if st.session_state.get('perfil') != 'preparador': return
@@ -3858,191 +3690,29 @@ def exibir_alertas_preparador():
         st.markdown(html_alertas, unsafe_allow_html=True)
 
 
-def dar_baixa_armario(
-    ordem_alvo,
-    operador_nome="SISTEMA",
-    maq_id=None,
-    setor=None,
-):
-    # Regras:
-    # AFC Preparação: baixa.
-    # AFC Sequência: baixa.
-    # RTF Haste: baixa.
-    # RTF Guia: NÃO baixa.
-    if not ordem_alvo or not str(ordem_alvo).strip():
+def dar_baixa_armario(ordem_alvo, operador_nome="SISTEMA", maq_id=None, setor=None, apontamento=None):
+    op = re.sub(r'\.0$', '', str(ordem_alvo or '').strip()).lstrip('0').upper()
+    if not op or not maq_id or not setor or not tabela_existe(ARQUIVO_ARMARIOS):
         return False
-    if not os.path.exists(ARQUIVO_ARMARIOS):
+    df = _normalizar_armarios_df(_v2_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS)}'))
+    gav = _v2_gaveta_maquina(f'{setor} {maq_id}',df)
+    if not gav:
         return False
-
-    def _norm_op(valor):
-        txt = str(valor or "").strip().upper().replace(".0", "")
-        txt = txt.lstrip("0")
-        return txt or "0"
-
-    def _norm_txt(valor):
-        txt = unicodedata.normalize("NFKD", str(valor or ""))
-        return "".join(
-            c for c in txt
-            if not unicodedata.combining(c)
-        ).upper().strip()
-
-    ordem_formatada = _norm_op(ordem_alvo)
-
+    op_gav = re.sub(r'\.0$', '', str(gav['Ordem']).strip()).lstrip('0').upper()
+    if op_gav != op:
+        # Nunca baixa outra OP, outro setor ou outra máquina como fallback.
+        if op_gav: st.warning(f"Gaveta {gav['Posicao']}: OP {op_gav} mantida. OP solicitada {op} é diferente.")
+        return False
+    _atualizar_gaveta_armario_rapido(gav['Armario'],gav['Posicao'],{
+        'Ordem':'','Item':'','Status':'VAZIO','Data_Hora':datetime.now(FUSO_BR).strftime('%H:%M'),'Observacao':'','Rebolo':''},
+        origem='baixa_inicio_setup', esperado=gav, operador_override=operador_nome, apontamento=apontamento)
+    # A auditoria definitiva está na mesma transação da baixa. O alerta legado é adicional.
     try:
-        df_arm = pd.read_csv(
-            ARQUIVO_ARMARIOS,
-            dtype=str,
-        ).fillna("")
-    except Exception as exc:
-        raise RuntimeError(
-            f"Não foi possível consultar o armário para baixar a OP {ordem_formatada}: {exc}"
-        )
-
-    if df_arm.empty:
-        return False
-
-    for col in [
-        "Armario", "Posicao", "Ordem", "Item",
-        "Status", "Data_Hora", "Observacao", "Rebolo"
-    ]:
-        if col not in df_arm.columns:
-            df_arm[col] = ""
-
-    ordem_busca = df_arm["Ordem"].map(_norm_op)
-    candidatos = df_arm[ordem_busca.eq(ordem_formatada)].copy()
-
-    if not candidatos.empty and setor:
-        setor_norm = _norm_txt(setor)
-        if setor_norm == "AFC":
-            filtro_setor = candidatos["Armario"].map(
-                lambda x: "AFIADOR" in _norm_txt(x)
-            )
-        elif setor_norm == "RTF":
-            filtro_setor = candidatos["Armario"].map(
-                lambda x: "RETIFIC" in _norm_txt(x)
-            )
-        else:
-            filtro_setor = pd.Series(
-                [True] * len(candidatos),
-                index=candidatos.index,
-            )
-
-        filtrados = candidatos[filtro_setor]
-        if not filtrados.empty:
-            candidatos = filtrados
-
-    if not candidatos.empty and maq_id is not None:
-        m = re.search(r"\d+", str(maq_id))
-        if m:
-            pos_alvo = int(m.group(0))
-            pos_num = pd.to_numeric(
-                candidatos["Posicao"],
-                errors="coerce",
-            )
-            filtrados = candidatos[pos_num.eq(pos_alvo)]
-            if not filtrados.empty:
-                candidatos = filtrados
-
-    # Fallback por máquina + setor se a OP não bater por formatação.
-    if candidatos.empty and maq_id is not None and setor:
-        m = re.search(r"\d+", str(maq_id))
-        if m:
-            pos_alvo = int(m.group(0))
-            pos_num = pd.to_numeric(
-                df_arm["Posicao"],
-                errors="coerce",
-            )
-            setor_norm = _norm_txt(setor)
-
-            if setor_norm == "AFC":
-                filtro_setor = df_arm["Armario"].map(
-                    lambda x: "AFIADOR" in _norm_txt(x)
-                )
-            elif setor_norm == "RTF":
-                filtro_setor = df_arm["Armario"].map(
-                    lambda x: "RETIFIC" in _norm_txt(x)
-                )
-            else:
-                filtro_setor = pd.Series(
-                    [True] * len(df_arm),
-                    index=df_arm.index,
-                )
-
-            candidatos = df_arm[
-                pos_num.eq(pos_alvo)
-                & filtro_setor
-                & df_arm["Status"].astype(str).str.upper().ne("VAZIO")
-            ].copy()
-
-    if candidatos.empty:
-        return False
-
-    linha = candidatos.iloc[0]
-    armario_removido = str(linha["Armario"]).strip()
-    maq_removida = str(linha["Posicao"]).strip()
-    item_removido = str(linha["Item"]).strip()
-    rebolo_removido = str(linha["Rebolo"]).strip()
-
-    # PRIMEIRO: baixa obrigatória da gaveta.
-    _atualizar_gaveta_armario_rapido(
-        armario_removido,
-        maq_removida,
-        {
-            "Ordem": "",
-            "Item": "",
-            "Status": "VAZIO",
-            "Data_Hora": datetime.now(FUSO_BR).strftime("%H:%M"),
-            "Observacao": "",
-            "Rebolo": "",
-        },
-        origem="baixa_inicio_setup",
-    )
-
-    # Confirma a posição alterada.
-    tab = _quote_identifier(ARQUIVO_ARMARIOS)
-    result = turso_request(
-        f"""SELECT "Ordem","Item","Status","Rebolo"
-            FROM {tab}
-            WHERE "Armario"=?
-            AND CAST("Posicao" AS INTEGER)=?
-            LIMIT 1""",
-        [armario_removido, int(float(maq_removida))],
-        want_rows=True,
-    )
-    df_check = _resultado_turso_df(result)
-
-    if df_check.empty:
-        raise RuntimeError("Gaveta não encontrada após a baixa.")
-
-    check = df_check.iloc[0]
-    if (
-        str(check.get("Ordem", "") or "").strip()
-        or str(check.get("Item", "") or "").strip()
-        or str(check.get("Rebolo", "") or "").strip()
-        or str(check.get("Status", "") or "").strip().upper() != "VAZIO"
-    ):
-        raise RuntimeError(
-            f"A OP {ordem_formatada} não foi retirada da gaveta."
-        )
-
-    # DEPOIS: histórico/alerta. Se falhar, a baixa continua válida.
-    try:
-        salvar_csv(
-            {
-                "Data_Hora": datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M"),
-                "Armario": armario_removido,
-                "Maquina": maq_removida,
-                "Ordem_Retirada": ordem_formatada,
-                "Item": item_removido,
-                "Rebolo": rebolo_removido,
-                "Preparador": operador_nome,
-            },
-            ARQUIVO_ALERTAS,
-        )
+        salvar_csv({'Data_Hora':datetime.now(FUSO_BR).strftime('%d/%m/%Y %H:%M'), 'Armario':gav['Armario'], 'Maquina':gav['Posicao'],'Ordem_Retirada':op,'Item':gav['Item'],'Rebolo':gav['Rebolo'],'Preparador':operador_nome},ARQUIVO_ALERTAS)
     except Exception:
         pass
-
     return True
+
 
 
 
@@ -4229,14 +3899,13 @@ def definir_estados(valores):
         st.session_state[chave] = valor
 
 def executar_manutencao_periodica():
-    # O turno é calculado localmente; só acessamos o banco quando a chave de turno muda.
-    # Isso elimina checagens periódicas durante a navegação normal.
-    chave_turno = get_turno_logico()
-    if st.session_state.get('_manutencao_turno_chave') == chave_turno:
+    agora = datetime.now(FUSO_BR)
+    chave = (get_turno_logico(agora), agora.strftime('%H:%M'))
+    if st.session_state.get('_manutencao_turno_chave_v2') == chave:
         return
-    st.session_state['_manutencao_turno_chave'] = chave_turno
     checar_e_auto_encerrar()
-    verificar_virada_turno()
+    st.session_state['_manutencao_turno_chave_v2'] = chave
+
 
 
 def _normalizar_status_operacional_atual(status):
@@ -4993,14 +4662,7 @@ def painel_controle_maquina(maq_id, setor):
                     st_final = f"PRODUZINDO {tags_prod}".strip()
                     if obs_fast.strip(): st_final += f" [Obs: {obs_fast.strip()}]"
                     
-                    if "[Ordem:" in st_atual and "GUIA" not in st_atual.upper():
-                        op_ext = st_atual.split("[Ordem:")[1].split("]")[0].strip()
-                        dar_baixa_armario(
-                            op_ext,
-                            st.session_state.get('operador', 'SISTEMA'),
-                            maq_id=maq_id,
-                            setor=setor,
-                        )
+                    # A retirada ocorre no início, nunca novamente ao concluir.
                     
                     salvar_csv({"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_final, "Hora": hora_br_str}, ARQUIVO_DADOS)
                     st.session_state['maq_ativa'] = None
@@ -5111,14 +4773,11 @@ def painel_controle_maquina(maq_id, setor):
                         if pcs_hora.strip(): st_final += f" [Pçs/Hora: {pcs_hora.strip()}]"
                         if obs.strip(): st_final += f" [Obs: {obs.strip()}]"
                         
+                        apontamento = {"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_final, "Hora": hora_br_str}
+                        baixou = False
                         if "GUIA" not in st_atual.upper():
-                            dar_baixa_armario(
-                                ordem_limpa,
-                                st.session_state.get('operador', 'SISTEMA'),
-                                maq_id=maq_id,
-                                setor=setor,
-                            )
-                        salvar_csv({"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_final, "Hora": hora_br_str}, ARQUIVO_DADOS)
+                            baixou = dar_baixa_armario(ordem_limpa,st.session_state.get('operador','SISTEMA'),maq_id=maq_id,setor=setor,apontamento=apontamento)
+                        if not baixou: salvar_csv(apontamento,ARQUIVO_DADOS)
                         st.session_state['maq_ativa'] = None
                         del st.session_state[flow_key]
                         st.success("✅ Apontamento registrado! Máquina em Produção.")
@@ -5796,43 +5455,22 @@ def painel_controle_maquina(maq_id, setor):
 
                         if not is_guia:
                             if is_haste:
-                                item_buscado = item_entrada_auto
-                                st_andamento += f" [Ordem: {nova_ordem_limpa}]"
-                                st_andamento += f" [Novo Item: {item_buscado}]"
-                                dar_baixa_armario(
-                                    nova_ordem_limpa,
-                                    st.session_state.get('operador', 'SISTEMA'),
-                                    maq_id=maq_id,
-                                    setor=setor,
-                                )
-
+                                st_andamento += f" [Ordem: {nova_ordem_limpa}] [Novo Item: {item_entrada_auto}]"
                             elif is_comum:
                                 item_buscado = buscar_item_por_ordem(nova_ordem_limpa)
-                                st_andamento += f" [Ordem: {nova_ordem_limpa}]"
-                                st_andamento += f" [Novo Item: {item_buscado}]"
-                                dar_baixa_armario(
-                                    nova_ordem_limpa,
-                                    st.session_state.get('operador', 'SISTEMA'),
-                                    maq_id=maq_id,
-                                    setor=setor,
-                                )
-
+                                st_andamento += f" [Ordem: {nova_ordem_limpa}] [Novo Item: {item_buscado}]"
                             elif is_seq:
-                                # AFC SEQUÊNCIA: a OP sai da gaveta ao iniciar.
-                                # Mantém o item atual e troca somente a OP.
                                 st_andamento += f" [Ordem: {nova_ordem_limpa}]"
-                                dar_baixa_armario(
-                                    nova_ordem_limpa,
-                                    st.session_state.get('operador', 'SISTEMA'),
-                                    maq_id=maq_id,
-                                    setor=setor,
-                                )
-                        else:
-                            # RTF GUIA: NÃO retirar a OP da gaveta.
-                            if nova_ordem_limpa:
-                                st_andamento += f" [Ordem: {nova_ordem_limpa}]"
-                            
-                        salvar_csv({"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_andamento, "Hora": hora_br_str}, ARQUIVO_DADOS)
+                        elif nova_ordem_limpa:
+                            st_andamento += f" [Ordem: {nova_ordem_limpa}]"
+                        apontamento={"Setor":setor,"Maquina":f"{setor} {maq_id}","Operador":st.session_state['operador'],"Status":st_andamento,"Hora":hora_br_str}
+                        baixou=False
+                        if not is_guia and nova_ordem_limpa:
+                            baixou=dar_baixa_armario(nova_ordem_limpa,nome_final,maq_id=maq_id,setor=setor,apontamento=apontamento)
+                        if is_haste and not baixou:
+                            st.error('A OP da gaveta mudou ou não está disponível. Atualize e confira antes de iniciar Haste.')
+                            return
+                        if not baixou: salvar_csv(apontamento,ARQUIVO_DADOS)
                         st.session_state['maq_ativa'] = None
                         del st.session_state[flow_key]
                         st.success("✅ Preparação iniciada!")
@@ -6401,32 +6039,20 @@ def _info_programacao_home(status, agora=None):
 
 
 def _inicios_preparacao_ativa_home():
-    """Primeiro PREPARANDO do ciclo ativo, sem reiniciar ao trocar preparador."""
+    def carregar():
+        if not tabela_existe(ARQUIVO_DADOS): return {}
+        _garantir_indice_operacao()
+        tab=_quote_identifier(ARQUIVO_DADOS)
+        df=_v2_select(f"""SELECT m.Maquina, (SELECT p.Hora FROM {tab} p
+            WHERE p.Maquina=m.Maquina AND p.rowid>COALESCE((SELECT r.rowid FROM {tab} r WHERE r.Maquina=m.Maquina AND
+            (UPPER(TRIM(r.Status)) LIKE 'PRODUZINDO%' OR UPPER(TRIM(r.Status)) LIKE 'PARADA%' OR UPPER(TRIM(r.Status)) LIKE 'MANUTEN%') ORDER BY r.rowid DESC LIMIT 1),0)
+            AND UPPER(TRIM(p.Status)) LIKE 'PREPARANDO%' ORDER BY p.rowid LIMIT 1) AS Hora
+            FROM "__estado_maquinas" m WHERE UPPER(TRIM(m.Status)) LIKE 'PREPARANDO%'""")
+        return {str(r['Maquina']):str(r['Hora']) for r in df.to_dict('records') if r.get('Hora')}
     try:
-        df = pd.read_csv(ARQUIVO_DADOS)
-    except Exception:
-        return {}
-    if df.empty or 'Maquina' not in df.columns:
-        return {}
-    saida = {}
-    for maq, dfm in df.groupby('Maquina', sort=False):
-        inicio = ''
-        ativo = False
-        for _, row in dfm.iterrows():
-            st_up = str(row.get('Status', '')).strip().upper()
-            if st_up.startswith('PREPARANDO'):
-                if not ativo:
-                    inicio = str(row.get('Hora', '') or '').strip()
-                    ativo = True
-            elif (
-                st_up.startswith('PRODUZINDO') or st_up.startswith('PARADA') or
-                st_up.startswith('MANUTENÇÃO') or st_up.startswith('MANUTENCAO')
-            ):
-                inicio = ''
-                ativo = False
-        if ativo and inicio:
-            saida[str(maq).strip()] = inicio
-    return saida
+        _garantir_estado_maquinas()
+        return _eco_cache(('inicios_ativos',),15,carregar)
+    except Exception: return {}
 
 
 def _render_prep_item(setor, maq, status, hora_inicio, operador, tipo, tempo_info=None):
@@ -6509,6 +6135,11 @@ def _datetime_evento_setup_home(data_str, hora_str, turno=''):
 
 
 def _metricas_setups_mes_home(agora=None):
+    agora=agora or datetime.now(FUSO_BR)
+    return _eco_cache(('setup_mes',agora.strftime('%Y-%m')),120,lambda:_metricas_setups_mes_home_impl(agora),analitico=True)
+
+
+def _metricas_setups_mes_home_impl(agora=None):
     """Quantidade e tempo médio dos SETUPS CONCLUÍDOS no mês atual."""
     agora = agora or datetime.now(FUSO_BR)
     primeiro_mes = datetime(agora.year, agora.month, 1, tzinfo=FUSO_BR)
@@ -6531,19 +6162,16 @@ def _metricas_setups_mes_home(agora=None):
     except Exception:
         pass
     try:
-        if tabela_existe(ARQUIVO_DADOS):
-            tab = _quote_identifier(ARQUIVO_DADOS)
-            result = turso_request(
-                f"""SELECT rowid AS "_ord", "Setor", "Maquina", "Status", "Hora" FROM {tab} ORDER BY rowid""",
-                want_rows=True
-            )
-            dfc = _resultado_turso_df(result)
-            if not dfc.empty:
-                data_logica, turno_logico = get_turno_logico()
-                dfc['Data_Registro'] = data_logica
-                dfc['Turno_Registro'] = turno_logico
-                dfc['_fonte'] = 'atual'
-                partes.append(dfc)
+        _v2_instalar()
+        dfc = _v2_select("SELECT id AS _ord, Setor, Maquina, Status, Hora, instante FROM otec_v2_eventos WHERE instante>=? ORDER BY id", [_v2_iso(primeiro_mes-timedelta(days=2))])
+        if not dfc.empty:
+            dt_reg = dfc['instante'].map(_v2_dt)
+            logicos = dt_reg.map(get_turno_logico)
+            dfc['Data_Registro'] = logicos.map(lambda x:x[0])
+            dfc['Turno_Registro'] = logicos.map(lambda x:x[1])
+            dfc['_fonte'] = 'atual'
+            dfc['Hora'] = dt_reg.map(lambda x:x.strftime('%H:%M'))
+            partes.append(dfc)
     except Exception:
         pass
     chaves = ['rtf_guia','rtf_haste','rtf_haste_diametro','rtf_haste_rebolo','rtf_haste_completa','afc_preparacao','afc_sequencia']
@@ -6628,6 +6256,11 @@ def _metricas_setups_mes_home(agora=None):
 
 
 def _metricas_centerless_mes_9999(agora=None):
+    agora=agora or datetime.now(FUSO_BR)
+    return _eco_cache(('centerless_mes',agora.strftime('%Y-%m')),120,lambda:_metricas_centerless_mes_9999_impl(agora),analitico=True)
+
+
+def _metricas_centerless_mes_9999_impl(agora=None):
     agora = agora or datetime.now(FUSO_BR)
     mes_ref = agora.strftime("%m/%Y")
     saida = {
@@ -8104,18 +7737,18 @@ def _usinagem_status_atual():
             return saida
 
         tab = _quote_identifier(ARQUIVO_USINAGEM_DADOS)
-        result = turso_request(
-            f"""SELECT t.*
-                FROM {tab} AS t
-                INNER JOIN (
-                    SELECT "Maquina", MAX(rowid) AS rid
-                    FROM {tab}
-                    GROUP BY "Maquina"
-                ) AS x
-                ON x.rid=t.rowid""",
-            want_rows=True,
-        )
-        df = _resultado_turso_df(result)
+        cache=_runtime_db_cache()
+        if not cache.get('eco_usinagem_index'):
+            turso_request(f'CREATE INDEX IF NOT EXISTS idx_eco_usi_maq ON {tab}(Maquina)',want_rows=False,timeout=120)
+            cache['eco_usinagem_index']=True
+        def carregar():
+            maquinas=list(USINAGEM_TODAS_MAQUINAS); partes=[]
+            for i in range(0,len(maquinas),100):
+                lote=maquinas[i:i+100]
+                values=','.join('(?)' for _ in lote)
+                partes.append(_v2_select(f"WITH maquinas(maq) AS (VALUES {values}) SELECT t.* FROM maquinas m JOIN {tab} t ON t.rowid=(SELECT rowid FROM {tab} WHERE Maquina=m.maq ORDER BY rowid DESC LIMIT 1)",lote))
+            return pd.concat(partes,ignore_index=True) if partes else pd.DataFrame()
+        df = _eco_cache(('usinagem_status',),10,carregar)
 
         if df.empty:
             return saida
@@ -12981,6 +12614,7 @@ def _detalhe_kpi_home_simples(
 
 
 def _tela_menu_dashboard_9999():
+    _v2_painel_extras()
     exibir_alertas_preset()
     exibir_alertas_preparador()
 
@@ -13668,6 +13302,7 @@ def _tela_menu_classico():
 
 
 def _tela_menu_dashboard_preset():
+    _v2_painel_extras()
     # Dashboard operacional do Pré-Set (4040/5050/6060).
     # As médias/analytics gerenciais continuam exclusivas do 9999.
     exibir_alertas_preset()
@@ -14966,9 +14601,7 @@ def tela_checkup():
                                 novas_linhas.append({"Setor": dados['setor'], "Maquina": key_maq, "Operador": st.session_state['operador'], "Status": st_final, "Hora": hora_br_str})
                                 
                         if novas_linhas:
-                            df_dados = pd.read_csv(ARQUIVO_DADOS) if os.path.exists(ARQUIVO_DADOS) else pd.DataFrame(columns=["Setor", "Maquina", "Operador", "Status", "Hora"])
-                            df_dados = pd.concat([df_dados, pd.DataFrame(novas_linhas)], ignore_index=True)
-                            df_dados.to_csv(ARQUIVO_DADOS, index=False)
+                            salvar_tabela(pd.DataFrame(novas_linhas), ARQUIVO_DADOS, modo="append")
                             st.success("✅ Previsões atualizadas com sucesso!")
                             st.rerun()
                         else: st.info("Nenhuma alteração de horário detectada.")
@@ -15355,7 +14988,7 @@ def tela_editar():
     
     if perfil == 'adm':
         col_salvar, col_apagar = st.columns([2, 1])
-        if col_apagar.button("🗑️ ZERAR DADOS DO TURNO", use_container_width=True):
+        if col_apagar.button("🗑️ ZERAR DADOS DO TURNO", use_container_width=True, disabled=True):
             if os.path.exists(ARQUIVO_DADOS):
                 os.remove(ARQUIVO_DADOS)
             st.success(
@@ -15376,7 +15009,7 @@ def tela_editar():
         busca_maq = st.text_input("🔍 Pesquisar Máquina:", placeholder="Digite o número (ex: 6-868, 30-161...)")
         if busca_maq.strip(): df_editar = df_editar[df_editar['Maquina'].str.contains(busca_maq.strip(), case=False, na=False)]
         
-        df_editado = st.data_editor(df_editar, num_rows="dynamic", use_container_width=True)
+        df_editado = st.data_editor(df_editar, num_rows="fixed", disabled=["Setor","Maquina","Operador"], use_container_width=True)
         
         if col_salvar.button("💾 Salvar Alterações", use_container_width=True, type="primary"):
             indices_originais = df_editar.index.tolist()
@@ -15408,18 +15041,29 @@ def tela_editar():
                         "Hora": hora_nova,
                     }])
                     df_maq = pd.concat([df_maq, nova_linha], ignore_index=True)
-            df_maq.to_csv(ARQUIVO_DADOS, index=False)
-            st.success("✨ Banco de dados atualizado com sucesso!")
+            alteracoes = []
+            for idx, row in df_editado.iterrows():
+                if idx not in df_editar.index: continue
+                antigo = df_editar.loc[idx]
+                novo = df_maq.loc[idx]
+                if str(antigo['Status']) != str(novo['Status']) or str(antigo['Hora']) != str(novo['Hora']):
+                    alteracoes.append({c: novo.get(c, '') for c in _V2_COLS})
+            if alteracoes:
+                salvar_tabela(pd.DataFrame(alteracoes), ARQUIVO_DADOS, modo="append")
+            st.success("✨ Correções registradas sem apagar apontamentos anteriores!")
             st.rerun()
     else: st.info("Nenhum apontamento encontrado no sistema.")
 
 def tela_historico():
     botao_navegar("⬅️ Voltar ao Menu", 'menu')
     st.markdown("#### 📊 Histórico e Exportações")
+    if st.session_state.get("perfil")=="adm":
+        with st.expander("Novos relatórios de abertura e fechamento"):
+            _v2_render_relatorios()
     aba1, aba2 = st.tabs(["📝 Relatórios Textuais", "📥 Banco de Eventos (Planilha)"])
     with aba1:
         if st.session_state['perfil'] == 'adm' and os.path.exists(ARQUIVO_HISTORICO):
-            if st.button("🗑️ APAGAR HISTÓRICO DE RELATÓRIOS", type="secondary"):
+            if st.button("🗑️ APAGAR HISTÓRICO DE RELATÓRIOS", type="secondary", disabled=True):
                 os.remove(ARQUIVO_HISTORICO); st.rerun()
         if os.path.exists(ARQUIVO_HISTORICO):
             df_hist = pd.read_csv(ARQUIVO_HISTORICO)
@@ -15441,25 +15085,10 @@ def tela_historico():
 
 def tela_relatorio():
     botao_navegar("⬅️ Voltar à Central", 'hub_relatorios')
-    st.markdown("#### 📋 Fechamento e Relatório de Turno")
-    col1, col2 = st.columns(2)
-    gerar = col1.button("👁 Visualizar", use_container_width=True)
-    encerrar = col2.button("🛑 ENCERRAR TURNO MANUALMENTE", type="primary", use_container_width=True)
-        
-    if gerar or encerrar:
-        curr_d, curr_t = get_turno_logico()
-        df_completo = pd.read_csv(ARQUIVO_DADOS) if os.path.exists(ARQUIVO_DADOS) else pd.DataFrame(columns=["Setor", "Maquina", "Operador", "Status", "Hora"])
-        texto_padrao, texto_tempos = gerar_textos_fechamento(curr_d, df_completo, curr_t)
+    st.markdown("#### 📋 Relatórios de abertura e fechamento de turno")
+    st.caption("Horários oficiais: 06:30 • 14:30 • 22:30. Os apontamentos não são apagados na virada.")
+    _v2_render_relatorios()
 
-        st.markdown("##### 📄 Relatório 1 (Padrão e Limpo)")
-        st.code(texto_padrao, language="text")
-        st.markdown("##### ⏱️ Relatório 2 (Tempos e Repasses)")
-        st.code(texto_tempos, language="text")
-        
-        if encerrar:
-            executar_fechamento_silencioso(curr_d, curr_t)
-            st.success("✨ Turno encerrado manualmente! O banco de dados foi limpo e está pronto para continuar.")
-            st.rerun()
 
 
 # =============================================================
@@ -15690,6 +15319,11 @@ def tela_armarios():
         arm_sel = gaveta['armario']
         pos_sel = gaveta['posicao']
         status_sel = gaveta['status']
+        esperado_gav = {'Ordem':gaveta.get('ordem',''),'Item':gaveta.get('item',''),'Status':status_sel,'Rebolo':gaveta.get('rebolo',''),'Observacao':gaveta.get('observacao','')}
+        base_gav = _normalizar_armarios_df(df_arm)
+        base_gav = base_gav[(base_gav.Armario==arm_sel)&(base_gav.Posicao==str(pos_sel))]
+        esperado_gav['Data_Hora']=gaveta.get('data_hora','')
+        esperado_gav = {k:('' if str(v)=='nan' else str(v or '')) for k,v in esperado_gav.items()}
         op_sel = gaveta['ordem']
         item_sel = gaveta['item']
         obs_sel = gaveta.get('observacao', '')
@@ -15764,7 +15398,7 @@ def tela_armarios():
                                     "Observacao": obs_final,
                                     "Rebolo": rebolo_in.strip(),
                                 },
-                                origem="guardar_setup_gaveta"
+                                origem="guardar_setup_gaveta", esperado=esperado_gav
                             )
                             st.session_state['gaveta_selecionada'] = None
                             st.success(f"✅ Setup guardado na gaveta da MÁQUINA {pos_sel}!")
@@ -15820,7 +15454,7 @@ def tela_armarios():
                                     "Observacao": obs_final,
                                     "Rebolo": novo_rebolo.strip(),
                                 },
-                                origem="editar_gaveta"
+                                origem="editar_gaveta", esperado=esperado_gav
                             )
                             st.session_state['gaveta_selecionada'] = None
                             st.success("✅ Gaveta atualizada com sucesso!")
@@ -15839,7 +15473,7 @@ def tela_armarios():
                                 "Observacao": "",
                                 "Rebolo": "",
                             },
-                            origem="liberar_gaveta"
+                            origem="liberar_gaveta", esperado=esperado_gav
                         )
                         st.session_state['gaveta_selecionada'] = None
                         st.success("✅ Gaveta liberada com sucesso!")
@@ -15988,7 +15622,8 @@ def tela_armarios():
                                     'ordem': gav.get('Ordem', ''),
                                     'item': gav.get('Item', ''),
                                     'observacao': gav.get('Observacao', ''),
-                                    'rebolo': gav.get('Rebolo', '')
+                                    'rebolo': gav.get('Rebolo', ''),
+                                    'data_hora': gav.get('Data_Hora','')
                                 }
                                 st.rerun()
                             else:
@@ -16434,7 +16069,7 @@ def tela_armarios():
                                         "Observacao": obs_final,
                                         "Rebolo": rebolo_in.strip(),
                                     },
-                                    origem="alimentar_sequencial"
+                                    origem="alimentar_sequencial", esperado=_normalizar_armarios_df(df_arm_seq.loc[idx]).iloc[0].to_dict()
                                 )
 
                                 # Limpa somente o rascunho DESTA máquina
@@ -16483,14 +16118,16 @@ def tela_armarios():
             )
 
     with aba3:
-        st.markdown("#### 🔔 Histórico de Setups Retirados para a Produção")
+        _v2_historico_gavetas()
+        st.divider()
+        st.markdown("#### 🔔 Histórico de Setups Retirados para a Produção (legado)")
         st.markdown("<p style='font-size: 13px; color: #A1A1AA;'>Acompanhe em tempo real as OPs que os preparadores retiraram das gavetas e assumiram na máquina.</p>", unsafe_allow_html=True)
         if os.path.exists(ARQUIVO_ALERTAS):
             df_alertas = pd.read_csv(ARQUIVO_ALERTAS)
             if not df_alertas.empty:
                 st.dataframe(df_alertas.sort_values(by="Data_Hora", ascending=False), use_container_width=True, hide_index=True)
                 if st.session_state['perfil'] in ['preset', 'adm']:
-                    if st.button("🗑️ Limpar Histórico de Alertas", type="secondary"):
+                    if st.button("🗑️ Limpar Histórico de Alertas", type="secondary", disabled=True):
                         os.remove(ARQUIVO_ALERTAS)
                         st.rerun()
             else: st.info("Nenhum alerta registrado ainda.")
@@ -16643,15 +16280,14 @@ def tela_armarios():
             df_editado = st.data_editor(df_exibir, column_config=config_colunas, use_container_width=True, hide_index=True)
             
             if st.button("💾 Salvar Alterações em Lote", type="primary", use_container_width=True):
-                for idx, row in df_editado.iterrows():
-                    mask = (df_arm['Armario'] == row['Armario']) & (df_arm['Posicao'] == row['Posicao'])
-                    df_arm.loc[mask, 'Ordem'] = str(row['Ordem']).strip()
-                    df_arm.loc[mask, 'Item'] = str(row['Item']).strip()
-                    df_arm.loc[mask, 'Rebolo'] = str(row['Rebolo']).strip()
-                    df_arm.loc[mask, 'Status'] = str(row['Status']).strip()
-                    df_arm.loc[mask, 'Data_Hora'] = str(row['Data_Hora']).strip()
-                    df_arm.loc[mask, 'Observacao'] = str(row['Observacao']).strip()
-                df_arm.to_csv(ARQUIVO_ARMARIOS, index=False)
+                originais = _normalizar_armarios_df(df_exibir).set_index(['Armario','Posicao'])
+                for _, row in _normalizar_armarios_df(df_editado).iterrows():
+                    chave = (row['Armario'],row['Posicao'])
+                    if chave not in originais.index: continue
+                    antes = originais.loc[chave].to_dict()
+                    campos = {c:row[c] for c in _ARMARIO_COLUNAS_SQL[2:] if row[c]!=antes.get(c,'')}
+                    if campos:
+                        _atualizar_gaveta_armario_rapido(*chave,campos,origem='edicao_lote',esperado=antes)
                 st.success("✅ Armários atualizados em lote com sucesso!")
                 st.rerun()
         else:
@@ -16686,9 +16322,9 @@ def tela_armarios():
                 "Além disso, o backup automático continua sendo salvo antes de cada alteração."
             )
 
-            if tabela_existe(ARQUIVO_ARMARIOS_BACKUP):
+            if True:  # backup compacto ou legado
                 try:
-                    df_bkp = _normalizar_armarios_df(carregar_tabela(ARQUIVO_ARMARIOS_BACKUP, dtype=str))
+                    df_bkp = _eco_backup_atual()
                 except Exception as exc:
                     df_bkp = pd.DataFrame()
                     st.error(f"Não foi possível ler o último backup: {exc}")
@@ -16718,18 +16354,17 @@ def tela_armarios():
 
             st.divider()
             st.markdown("##### 🕘 Histórico de snapshots")
-            if tabela_existe(ARQUIVO_ARMARIOS_HISTORICO):
+            if True:  # inclui snapshots novos e antigos
+                antes = st.text_input("Mostrar snapshots anteriores ao ID (opcional)",key="eco_snap_antes").strip()
                 try:
-                    hist = carregar_tabela(ARQUIVO_ARMARIOS_HISTORICO, dtype=str)
+                    hist = _eco_snapshot_lista(antes or None,limite=30)
                 except Exception as exc:
                     hist = pd.DataFrame()
                     st.error(f"Não foi possível ler o histórico: {exc}")
 
                 if not hist.empty and "Snapshot_Id" in hist.columns:
-                    resumo = (
-                        hist.groupby(["Snapshot_Id", "Snapshot_Data", "Snapshot_Origem", "Snapshot_Operador"], dropna=False)
-                        .size().reset_index(name="Linhas").sort_values("Snapshot_Id", ascending=False)
-                    )
+                    resumo = hist
+                    st.caption("30 snapshots por página. Para ver anteriores, copie o último ID listado para o campo acima.")
                     st.dataframe(resumo.head(30), use_container_width=True, hide_index=True)
                     opcoes = resumo["Snapshot_Id"].astype(str).tolist()
                     snap = st.selectbox("Snapshot para restaurar:", opcoes, key="snapshot_armarios_restore")
@@ -16737,10 +16372,7 @@ def tela_armarios():
                     if st.button("↩️ Restaurar snapshot selecionado", use_container_width=True,
                                  disabled=not confirmar_hist, key="restore_armarios_snapshot"):
                         try:
-                            snap_df = hist[hist["Snapshot_Id"].astype(str) == str(snap)].copy()
-                            metadados = ["Snapshot_Id", "Snapshot_Data", "Snapshot_Origem", "Snapshot_Operador"]
-                            snap_df = snap_df.drop(columns=[c for c in metadados if c in snap_df.columns])
-                            snap_df = _normalizar_armarios_df(snap_df)
+                            snap_df = _eco_snapshot_ler(snap)
                             _salvar_armarios_protegido(snap_df, origem=f"restauracao_snapshot_{snap}", permitir_esvaziar=True)
                             st.success("✅ Snapshot restaurado com sucesso.")
                             st.rerun()
@@ -17106,6 +16738,421 @@ def tela_programador():
     render_grid_setor_prog(lista_afc, "AFIAÇÃO (AFC)")
     render_grid_setor_prog(lista_rtf, "RETÍFICA (RTF)")
 
+# =============================================================
+# CONTROLE DE TURNO E RASTREABILIDADE — V2 (Turso, não destrutivo)
+# =============================================================
+_V2_COLS = ['Setor','Maquina','Operador','Status','Hora']
+_V2_CLOCK = "strftime('%Y-%m-%dT%H:%M:%f','now','-3 hours')"
+
+
+def _v2_iso(dt):
+    return dt.astimezone(FUSO_BR).replace(tzinfo=None).isoformat(timespec='milliseconds')
+
+
+def _v2_dt(txt):
+    return datetime.fromisoformat(str(txt)).replace(tzinfo=FUSO_BR)
+
+
+def _v2_limites(dt):
+    d, turno = get_turno_logico(dt)
+    dia = datetime.strptime(d, '%d/%m/%Y').date()
+    h = {'1° TURNO': (6,30), '2° TURNO': (14,30), '3° TURNO': (22,30)}[turno]
+    ini = datetime.combine(dia, dtime(*h), tzinfo=FUSO_BR)
+    return ini, ini + timedelta(hours=8)
+
+
+def _v2_transacao(comandos):
+    steps = [_stmt_batch('BEGIN IMMEDIATE')]
+    for sql, args in comandos:
+        steps.append(_stmt_batch(sql, args, condition={'type':'ok','step':len(steps)-1}))
+    steps.append(_stmt_batch('COMMIT', condition={'type':'ok','step':len(steps)-1}))
+    steps.append(_stmt_batch('ROLLBACK', condition={'type':'or','conds':[{'type':'error','step':i} for i in range(len(steps))]}))
+    return _turso_batch_atomico(steps, timeout=60)
+
+
+def _v2_select(sql, args=None):
+    return _resultado_turso_df(turso_request(sql, args or [], True))
+
+
+def _v2_instalar(forcar=False):
+    cache = _runtime_db_cache()
+    with cache['lock']:
+        if cache.get('v2_ok') and not forcar:
+            return
+    tab = _quote_identifier(ARQUIVO_DADOS)
+    comandos = [
+        ('''CREATE TABLE IF NOT EXISTS otec_v2_meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL)''', []),
+        ('''CREATE TABLE IF NOT EXISTS otec_v2_eventos (id INTEGER PRIMARY KEY AUTOINCREMENT, instante TEXT NOT NULL, Setor TEXT, Maquina TEXT, Operador TEXT, Status TEXT, Hora TEXT, origem TEXT NOT NULL)''', []),
+        ('''CREATE INDEX IF NOT EXISTS otec_v2_eventos_data ON otec_v2_eventos(instante,id)''', []),
+        ('''CREATE INDEX IF NOT EXISTS otec_v2_eventos_maq ON otec_v2_eventos(Maquina,instante,id)''', []),
+        ('''CREATE TABLE IF NOT EXISTS otec_v2_turnos (inicio TEXT PRIMARY KEY, fim TEXT NOT NULL, abertura TEXT NOT NULL, fechamento TEXT, criado TEXT NOT NULL, fechado_em TEXT)''', []),
+        ('''CREATE TABLE IF NOT EXISTS otec_v2_gavetas (id INTEGER PRIMARY KEY AUTOINCREMENT, instante TEXT NOT NULL, armario TEXT, posicao TEXT, operador TEXT, origem TEXT, op_antes TEXT, item_antes TEXT, rebolo_antes TEXT, status_antes TEXT, op_depois TEXT, item_depois TEXT, rebolo_depois TEXT, status_depois TEXT, obs_antes TEXT, obs_depois TEXT)''', []),
+        ('''CREATE INDEX IF NOT EXISTS otec_v2_gavetas_data ON otec_v2_gavetas(instante,id)''', []),
+        ('''CREATE TABLE IF NOT EXISTS otec_v2_conferencias (chave TEXT PRIMARY KEY, maquina TEXT NOT NULL, preparador TEXT NOT NULL, armario TEXT, posicao TEXT, ordem TEXT, resposta TEXT NOT NULL, instante TEXT NOT NULL, resolvido TEXT)''', []),
+        (f'''INSERT OR IGNORE INTO otec_v2_meta VALUES ('implantacao',{_V2_CLOCK})''', []),
+    ]
+    if tabela_existe(ARQUIVO_DADOS):
+        comandos += [
+            (f'''INSERT INTO otec_v2_eventos(instante,Setor,Maquina,Operador,Status,Hora,origem)
+                 SELECT {_V2_CLOCK},t.Setor,t.Maquina,t.Operador,t.Status,t.Hora,'BASE MIGRADA'
+                 FROM {tab} t JOIN (SELECT Maquina,MAX(rowid) rid FROM {tab} GROUP BY Maquina) x ON x.rid=t.rowid
+                 WHERE NOT EXISTS (SELECT 1 FROM otec_v2_eventos e WHERE e.Maquina=t.Maquina)
+                 AND ({1 if forcar else 0}=1 OR NOT EXISTS (SELECT 1 FROM otec_v2_meta WHERE chave='eco_base_migrada_v1'))''', []),
+            ("INSERT OR IGNORE INTO otec_v2_meta VALUES ('eco_base_migrada_v1','1')", []),
+            (f'''CREATE TRIGGER IF NOT EXISTS otec_v2_operacao_insert AFTER INSERT ON {tab} BEGIN
+                 INSERT INTO otec_v2_eventos(instante,Setor,Maquina,Operador,Status,Hora,origem)
+                 VALUES ({_V2_CLOCK},NEW.Setor,NEW.Maquina,NEW.Operador,NEW.Status,NEW.Hora,'APONTAMENTO'); END''', []),
+            (f'''CREATE TRIGGER IF NOT EXISTS otec_v2_operacao_update AFTER UPDATE ON {tab}
+                 WHEN OLD.Status IS NOT NEW.Status OR OLD.Hora IS NOT NEW.Hora OR OLD.Operador IS NOT NEW.Operador BEGIN
+                 INSERT INTO otec_v2_eventos(instante,Setor,Maquina,Operador,Status,Hora,origem)
+                 VALUES ({_V2_CLOCK},NEW.Setor,NEW.Maquina,NEW.Operador,NEW.Status,NEW.Hora,'CORRECAO'); END''', []),
+        ]
+    _v2_transacao(comandos)
+    _eco_instalar_eventos()
+    with cache['lock']:
+        cache['v2_ok'] = True
+        cache['v2_trigger_ok'] = tabela_existe(ARQUIVO_DADOS)
+
+
+def _eco_instalar_eventos():
+    cache=_runtime_db_cache()
+    with cache['lock']:
+        trava=cache.setdefault('eco_schema_lock',threading.RLock())
+    with trava:
+        if cache.get('eco_eventos_ok'): return
+        _v2_transacao([
+            ('CREATE TABLE IF NOT EXISTS otec_v3_maquinas (maquina TEXT PRIMARY KEY)',[]),
+            ('CREATE INDEX IF NOT EXISTS idx_otec_v3_eventos_maq_id ON otec_v2_eventos(Maquina,id)',[]),
+            ("""INSERT OR IGNORE INTO otec_v3_maquinas SELECT DISTINCT Maquina FROM otec_v2_eventos WHERE Maquina IS NOT NULL AND NOT EXISTS (SELECT 1 FROM otec_v2_meta WHERE chave='eco_catalogo_v1')""",[]),
+            ("INSERT OR IGNORE INTO otec_v2_meta VALUES ('eco_catalogo_v1','1')",[]),
+            ("""CREATE TRIGGER IF NOT EXISTS otec_v3_catalogar_evento AFTER INSERT ON otec_v2_eventos WHEN NEW.Maquina IS NOT NULL BEGIN INSERT OR IGNORE INTO otec_v3_maquinas VALUES (NEW.Maquina); END""",[]),
+            ('CREATE INDEX IF NOT EXISTS idx_otec_v3_turnos_abertos ON otec_v2_turnos(inicio) WHERE fechamento IS NULL',[]),
+        ])
+        cache['eco_eventos_ok']=True
+
+
+def _v2_estado_antes(instante):
+    # Uma busca por máquina no índice (Maquina,instante,id), não uma janela sobre todo o histórico.
+    return _v2_select("""SELECT e.id,e.instante,e.Setor,e.Maquina,e.Operador,e.Status,e.Hora,e.origem
+        FROM otec_v3_maquinas m JOIN otec_v2_eventos e ON e.id=(
+          SELECT id FROM otec_v2_eventos WHERE Maquina=m.maquina AND instante<? ORDER BY instante DESC,id DESC LIMIT 1
+        ) ORDER BY m.maquina""",[_v2_iso(instante)])
+
+
+def _v2_eventos(ini, fim):
+    return _v2_select('SELECT * FROM otec_v2_eventos WHERE instante>=? AND instante<? ORDER BY instante,id', [_v2_iso(ini),_v2_iso(fim)])
+
+
+def _v2_norm(txt):
+    return unicodedata.normalize('NFKD',str(txt or '')).encode('ascii','ignore').decode().upper().strip()
+
+
+def _v2_alvo(row):
+    try:
+        _, alvo = _resolver_agendamento_status(str(row['Status']), _v2_dt(row['instante']))
+        return alvo
+    except Exception:
+        return None
+
+
+def _v2_assinatura(row):
+    status = str(row.get('Status',''))
+    if not _classificar_preparacao_home(status):
+        return None
+    alvo = _v2_alvo(row)
+    return (str(row.get('Maquina','')), _v2_iso(alvo) if alvo else '')
+
+
+def _v2_extras(ini, fim, base, eventos):
+    # Só conta programação nova para o próprio turno ou antecipada para ele.
+    # Reatribuição de preparador, adiamento dentro do turno e início de um setup
+    # já herdado não são novas preparações.
+    ativas = {}
+    for row in base.to_dict('records'):
+        if _v2_assinatura(row):
+            ativas[row['Maquina']] = row
+    saida = []
+    for row in eventos.to_dict('records'):
+        maq = row['Maquina']; anterior = ativas.get(maq)
+        sig = _v2_assinatura(row)
+        if not sig:
+            ativas.pop(maq,None); continue
+        alvo = _v2_alvo(row)
+        anterior_alvo = _v2_alvo(anterior) if anterior else None
+        atual_turno = alvo is None or ini <= alvo < fim
+        antes_turno = anterior is not None and (anterior_alvo is None or anterior_alvo < fim)
+        if atual_turno and not antes_turno and row.get('origem') != 'BASE MIGRADA':
+            saida.append({'Máquina':maq,'Incluída às':_v2_dt(row['instante']).strftime('%H:%M:%S'), 'Programada para':alvo.strftime('%d/%m %H:%M') if alvo else 'Imediata', 'Incluída por':row.get('Operador',''), 'Preparação':row.get('Status','')})
+        ativas[maq] = row
+    return saida
+
+
+def _v2_resumo_estado(df):
+    return [{'Máquina':str(r['Maquina']), 'Operador':str(r['Operador']), 'Status':str(r['Status']), 'Hora informada':str(r['Hora'])} for r in df.to_dict('records')]
+
+
+def _v2_abertura(ini, implantacao):
+    base = _v2_estado_antes(ini)
+    _, turno = get_turno_logico(ini)
+    return {'data':ini.strftime('%d/%m/%Y'), 'turno':turno, 'inicio':_v2_iso(ini), 'fim':_v2_iso(ini+timedelta(hours=8)), 'parcial':ini < implantacao, 'maquinas':_v2_resumo_estado(base), 'programadas':[r for r in _v2_resumo_estado(base[base.Status.map(lambda s: bool(_classificar_preparacao_home(s)))])] if not base.empty else []}
+
+
+def _v2_fechamento(ini, fim, implantacao):
+    base = _v2_estado_antes(ini)
+    eventos = _v2_eventos(ini, fim)
+    final = _v2_estado_antes(fim)
+    duracoes = []
+    inicio_medicao = max(ini, implantacao)
+    for maq in sorted(set(base.get('Maquina',[])) | set(eventos.get('Maquina',[]))):
+        prev = base[base.Maquina.eq(maq)]
+        status = str(prev.iloc[-1].Status) if not prev.empty else None
+        ref_status = prev.iloc[-1].instante if not prev.empty else _v2_iso(inicio_medicao)
+        cursor = inicio_medicao
+        acumulado = {}
+        def acumular(ate):
+            if status is None: return
+            categoria = _classificar_status_home(status)
+            if _classificar_preparacao_home(status)=='aguardando':
+                alvo = _v2_alvo({'Status':status,'instante':ref_status})
+                if alvo and cursor < alvo:
+                    limite = min(ate,alvo)
+                    acumulado['producao'] = acumulado.get('producao',0)+max(0,(limite-cursor).total_seconds())
+                    acumulado['aguardando'] = acumulado.get('aguardando',0)+max(0,(ate-limite).total_seconds())
+                    return
+                categoria = 'aguardando'
+            acumulado[categoria] = acumulado.get(categoria,0) + max(0,(ate-cursor).total_seconds())
+        for row in eventos[eventos.Maquina.eq(maq)].to_dict('records'):
+            quando = max(inicio_medicao,_v2_dt(row['instante']))
+            acumular(quando); cursor=quando; status=str(row['Status']); ref_status=row['instante']
+        acumular(fim)
+        duracoes.append({'Máquina':maq, **{k:round(v/60,2) for k,v in acumulado.items()}})
+    return {'data':ini.strftime('%d/%m/%Y'),'turno':get_turno_logico(ini)[1],'inicio':_v2_iso(ini),'parcial':ini < implantacao, 'maquinas':_v2_resumo_estado(final), 'extras':_v2_extras(ini, ini+timedelta(hours=8), base,eventos), 'eventos':eventos.to_dict('records'), 'minutos':duracoes, 'ate':_v2_iso(fim)}
+
+
+def _v2_atualizar_turnos():
+    _v2_instalar()
+    cache=_runtime_db_cache()
+    with cache['lock']:
+        trava=cache.setdefault('eco_turno_lock',threading.RLock())
+    with trava:
+        ini,_=_v2_limites(datetime.now(FUSO_BR))
+        if cache.get('eco_turno_ok')==_v2_iso(ini): return
+        _v2_atualizar_turnos_impl()
+        if _v2_limites(datetime.now(FUSO_BR))[0]==ini:
+            cache['eco_turno_ok']=_v2_iso(ini)
+
+
+def _v2_atualizar_turnos_impl():
+    _v2_instalar()
+    agora = datetime.now(FUSO_BR)
+    implantacao = _v2_dt(_v2_select("SELECT valor FROM otec_v2_meta WHERE chave='implantacao'").iloc[0,0])
+    ini_atual, _ = _v2_limites(agora)
+    ult = _v2_select('SELECT inicio FROM otec_v2_turnos WHERE fechamento IS NULL ORDER BY inicio LIMIT 1')
+    if not ult.empty:
+        ini = _v2_dt(ult.iloc[0,0])
+        if ini == ini_atual: return
+    else:
+        ultimo = _v2_select('SELECT fim FROM otec_v2_turnos ORDER BY inicio DESC LIMIT 1')
+        ini = _v2_dt(ultimo.iloc[0,0]) if not ultimo.empty else _v2_limites(implantacao)[0]
+    while ini <= ini_atual:
+        fim = ini + timedelta(hours=8)
+        existente = _v2_select('SELECT inicio FROM otec_v2_turnos WHERE inicio=?',[_v2_iso(ini)])
+        if existente.empty:
+            abertura = _v2_abertura(ini,implantacao)
+            turso_request(f'''INSERT OR IGNORE INTO otec_v2_turnos(inicio,fim,abertura,criado) VALUES (?,?,?,{_V2_CLOCK})''', [_v2_iso(ini),_v2_iso(fim),json.dumps(abertura,ensure_ascii=False)], False)
+        if fim <= agora:
+            rel = _v2_fechamento(ini,fim,implantacao)
+            turso_request(f'''UPDATE otec_v2_turnos SET fechamento=?,fechado_em={_V2_CLOCK} WHERE inicio=? AND fechamento IS NULL''', [json.dumps(rel,ensure_ascii=False,default=str),_v2_iso(ini)], False)
+        ini = fim
+
+
+def _v2_gaveta_maquina(maq, df):
+    m = re.search(r'\d+',str(maq)); setor=str(maq).split()[0]
+    if not m or setor not in ('AFC','RTF') or df.empty: return None
+    filtro = 'AFIADOR' if setor=='AFC' else 'RETIFIC'
+    linhas=df[df.Armario.map(_v2_norm).str.contains(filtro) & pd.to_numeric(df.Posicao,errors='coerce').eq(int(m.group()))]
+    return linhas.iloc[0].to_dict() if len(linhas)==1 else None
+
+
+def _v2_precisa_gaveta(maq,status):
+    up=_v2_norm(status)
+    return _classificar_preparacao_home(status)=='aguardando' and not (str(maq).startswith('RTF') and ('GUIA' in up or 'SEQUENCIA' in up))
+
+
+def _v2_pendencias():
+    _v2_instalar()
+    return _eco_cache(('pendencias',),10,_v2_pendencias_impl)
+
+
+def _v2_pendencias_impl():
+    _v2_instalar()
+    if not tabela_existe(ARQUIVO_ARMARIOS): return []
+    arm=_normalizar_armarios_df(_v2_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS)}'))
+    if arm.empty: raise RuntimeError('Armários sem dados; não foi possível conferir.')
+    estado=_v2_estado_antes(datetime.now(FUSO_BR)+timedelta(seconds=1))
+    candidatos=[r['Maquina'] for r in estado.to_dict('records') if _v2_precisa_gaveta(r['Maquina'],str(r['Status']))]
+    if not candidatos: return []
+    partes=[]
+    for i in range(0,len(candidatos),40):
+        lote=candidatos[i:i+40]
+        sql=' UNION ALL '.join('SELECT * FROM (SELECT id,Maquina,Status FROM otec_v2_eventos WHERE Maquina=? ORDER BY id DESC LIMIT 100)' for _ in lote)
+        partes.append(_v2_select(sql,lote))
+    ev_todos=pd.concat(partes,ignore_index=True).sort_values('id',ascending=False)
+    pend=[]; agora=datetime.now(FUSO_BR)
+    for row in estado.to_dict('records'):
+        maq,status=row['Maquina'],str(row['Status'])
+        if not _v2_precisa_gaveta(maq,status): continue
+        gav=_v2_gaveta_maquina(maq,arm)
+        if gav is None: continue
+        # Identidade do ciclo: primeiro evento após o último estado sem setup.
+        ev=ev_todos[ev_todos.Maquina.eq(maq)]
+        ciclo=row['id']
+        for e in ev.to_dict('records'):
+            if not _classificar_preparacao_home(e['Status']): break
+            ciclo=e['id']
+        prep=re.search(r'\[Prep(?:\. Sugerido)?\s*:\s*([^\]]+)\]',status,re.I)
+        nome=prep.group(1).strip().upper() if prep else ''
+        chave=f'{maq}|{ciclo}|{nome}'
+        resposta={}
+        alvo=_v2_alvo(row)
+        delta=int((alvo-agora).total_seconds()/60) if alvo else None
+        ordem=str(gav['Ordem']).strip()
+        vazio=not ordem or _v2_norm(gav['Status'])=='VAZIO'
+        pend.append({'chave':chave,'maq':maq,'nome':nome,'gav':gav,'vazio':vazio,'resposta':resposta,'alvo':alvo,'delta':delta,'status':status})
+    chaves=[p['chave'] for p in pend]
+    confs={}
+    for i in range(0,len(chaves),100):
+        lote=chaves[i:i+100]
+        conf=_v2_select('SELECT * FROM otec_v2_conferencias WHERE chave IN ('+','.join('?' for _ in lote)+')',lote)
+        confs.update({r['chave']:r for r in conf.to_dict('records')})
+    for p in pend: p['resposta']=confs.get(p['chave'],{})
+    return pend
+
+
+def _v2_conferir(p,resposta):
+    g=p['gav']
+    turso_request(f'''INSERT INTO otec_v2_conferencias(chave,maquina,preparador,armario,posicao,ordem,resposta,instante,resolvido)
+        VALUES (?,?,?,?,?,?,?,{_V2_CLOCK},NULL) ON CONFLICT(chave) DO UPDATE SET resposta=excluded.resposta,ordem=excluded.ordem,instante=excluded.instante,resolvido=NULL''', [p['chave'],p['maq'],p['nome'],g['Armario'],g['Posicao'],g['Ordem'],resposta],False)
+
+
+def _v2_tela_conferencia():
+    if st.session_state.get('perfil')!='preparador': return
+    nome=str(st.session_state.get('operador','')).strip().upper()
+    try:
+        itens=[p for p in _v2_pendencias() if p['nome']==nome and not p['resposta']]
+        for p in itens:
+            g=p['gav']; st.warning(f"{p['maq']} | Confira fisicamente a gaveta {g['Posicao']} — {g['Armario']}. Existe uma OP para esta preparação?")
+            st.caption(f"OP registrada no aplicativo: {g['Ordem'] or 'nenhuma'}")
+            a,b=st.columns(2)
+            if a.button('SIM — tem ordem',key='v2sim'+p['chave'],use_container_width=True):
+                _v2_conferir(p,'SIM'); st.rerun()
+            if b.button('NÃO — está vazia',key='v2nao'+p['chave'],use_container_width=True):
+                _v2_conferir(p,'NAO'); st.rerun()
+    except Exception as exc: st.warning(f'Conferência indisponível: {exc}')
+
+
+def _v2_painel_preset():
+    if st.session_state.get('perfil') not in ('preset','adm'): return
+    try:
+        pend=_v2_pendencias()
+        st.markdown('#### 🚨 Prioridades dos armários')
+        alertas=[]
+        for p in pend:
+            resp=p['resposta'].get('resposta','') if not p['resposta'].get('resolvido') else 'RESOLVIDO'; g=p['gav']; delta=p['delta']
+            if not (p['vazio'] or resp=='NAO'): continue
+            situacao='Sem horário — verificar necessidade de parada' if delta is None else ('Horário de parada atingido — verificar máquina' if delta<=0 else f'Parada prevista em {delta} min')
+            if resp=='SIM' and p['vazio']: situacao='Divergência: ordem física confirmada, cadastro vazio'
+            alertas.append({'Prioridade':'URGENTE' if resp=='NAO' or delta is None or delta<=0 else 'ALIMENTAR', 'Máquina':p['maq'],'Armário':g['Armario'],'Gaveta':g['Posicao'],'OP no app':g['Ordem'],'Previsão':p['alvo'].strftime('%d/%m %H:%M') if p['alvo'] else 'Sem horário','Situação':situacao,'Conferência':resp or 'Pendente','Preparador':p['nome']})
+        if alertas:
+            st.dataframe(pd.DataFrame(alertas).sort_values('Prioridade',ascending=False),hide_index=True,use_container_width=True)
+        else: st.success('Nenhuma gaveta vazia vinculada a preparação pendente.')
+        for p in pend:
+            if not p['resposta'].get('resolvido') and (p['resposta'].get('resposta')=='NAO' or (p['resposta'].get('resposta')=='SIM' and p['vazio'])):
+                if st.button(f"Confirmar regularização física — {p['maq']}",key='v2resolver'+p['chave'],disabled=p['vazio']):
+                    turso_request(f'UPDATE otec_v2_conferencias SET resolvido={_V2_CLOCK} WHERE chave=?',[p['chave']],False); st.rerun()
+        with st.expander('🗄️ Todas as gavetas vazias — com e sem parada prevista'):
+            if tabela_existe(ARQUIVO_ARMARIOS):
+                arm=_normalizar_armarios_df(_eco_select(f'SELECT * FROM {_quote_identifier(ARQUIVO_ARMARIOS)}',ttl=8))
+                vazias=arm[arm.Ordem.str.strip().eq('') | arm.Status.str.upper().eq('VAZIO')].copy()
+                mapa={(p['gav']['Armario'],p['gav']['Posicao']):p for p in pend}
+                vazias['Máquina / preparação']=vazias.apply(lambda r:mapa.get((r.Armario,r.Posicao),{}).get('maq','Sem preparação pendente'),axis=1)
+                vazias['Previsão de parada']=vazias.apply(lambda r: (mapa[(r.Armario,r.Posicao)]['alvo'].strftime('%d/%m %H:%M') if mapa[(r.Armario,r.Posicao)]['alvo'] else 'Sem horário definido') if (r.Armario,r.Posicao) in mapa else 'Sem parada programada',axis=1)
+                st.dataframe(vazias[['Armario','Posicao','Máquina / preparação','Previsão de parada','Observacao']],hide_index=True,use_container_width=True)
+        with st.expander('📦 Próximas entradas / preparações previstas',expanded=False):
+            dados=[{'Máquina':p['maq'],'Gaveta':p['gav']['Posicao'],'Armário':p['gav']['Armario'],'OP cadastrada':p['gav']['Ordem'],'Hora prevista':p['alvo'].strftime('%d/%m %H:%M') if p['alvo'] else 'Imediata / sem hora','Preparador':p['nome'],'Status':p['status']} for p in sorted(pend,key=lambda x:x['alvo'] or datetime.now(FUSO_BR))]
+            if dados: st.dataframe(pd.DataFrame(dados),hide_index=True,use_container_width=True)
+            else: st.info('Nenhuma preparação pendente com gaveta associada.')
+    except Exception as exc: st.warning(f'Não foi possível atualizar as prioridades: {exc}')
+
+
+def _v2_painel_extras():
+    try:
+        _v2_instalar(); ini,fim=_v2_limites(datetime.now(FUSO_BR))
+        extras=_eco_cache(('extras',_v2_iso(ini)),15,lambda:_v2_extras(ini,fim,_v2_estado_antes(ini),_v2_eventos(ini,min(fim,datetime.now(FUSO_BR)))))
+        st.markdown('#### ➕ Preparações adicionadas no próprio turno')
+        if extras: st.dataframe(pd.DataFrame(extras),hide_index=True,use_container_width=True)
+        else: st.caption('Nenhuma preparação extra identificada desde a implantação do novo controle.')
+    except Exception as exc: st.warning(f'Programação extra indisponível: {exc}')
+
+
+def _v2_historico_gavetas():
+    _v2_instalar()
+    st.markdown('#### 📦 Movimentações de gavetas — entradas e saídas')
+    dias=st.selectbox('Período do histórico',[1,7,30,90],index=1,key='v2histdias',format_func=lambda x:f'Últimos {x} dia(s)')
+    df=_eco_cache(('historico_gavetas',dias),30,lambda:_v2_select('SELECT * FROM otec_v2_gavetas WHERE instante>=? ORDER BY instante DESC,id DESC LIMIT 5000',[_v2_iso(datetime.now(FUSO_BR)-timedelta(days=dias))]))
+    if df.empty: st.info('Nenhuma movimentação registrada neste período no novo histórico.'); return
+    df['Movimento']=df.apply(lambda r:'SAÍDA' if r.op_antes and not r.op_depois else 'ENTRADA' if r.op_depois and not r.op_antes else 'TROCA' if r.op_antes!=r.op_depois else 'EDIÇÃO',axis=1)
+    filtro=st.selectbox('Movimento',['Todos','SAÍDA','ENTRADA','TROCA','EDIÇÃO'],key='v2histmov')
+    maq=st.text_input('Filtrar gaveta ou OP',key='v2histbusca').strip()
+    if filtro!='Todos': df=df[df.Movimento.eq(filtro)]
+    if maq: df=df[df[['posicao','op_antes','op_depois']].astype(str).apply(lambda s:s.str.contains(maq,regex=False)).any(axis=1)]
+    st.dataframe(df.drop(columns=['id']),hide_index=True,use_container_width=True)
+    st.download_button('Baixar movimentações',df.to_csv(index=False,sep=';').encode('utf-8-sig'),'movimentacoes_armarios.csv','text/csv',key='v2histdownload')
+
+
+def _v2_relatorio_texto(rel,titulo):
+    linhas=[f'OTEC — RELATÓRIO {titulo}',f"{rel.get('data','')} {rel.get('turno','')} | {rel.get('inicio','')} {rel.get('ate','')}"]
+    if rel.get('parcial'): linhas.append('ATENÇÃO: período parcial (implantação no decorrer do turno).')
+    for chave, nome in [('programadas','PREPARAÇÕES RECEBIDAS'),('maquinas','ESTADO DAS MÁQUINAS'),('extras','PREPARAÇÕES EXTRAS'),('minutos','MINUTOS POR SITUAÇÃO'),('eventos','APONTAMENTOS')]:
+        if chave not in rel: continue
+        linhas += ['',nome]
+        linhas += [' | '.join(f'{k}: {v}' for k,v in item.items()) for item in rel[chave]] or ['Nenhum registro.']
+    return '\n'.join(linhas)
+
+
+def _v2_render_relatorios():
+    if st.session_state.get('perfil')!='adm': st.info('Relatórios de gestão disponíveis para administração.'); return
+    try:
+        _v2_atualizar_turnos()
+        lista=_eco_select('SELECT inicio,fim,fechado_em FROM otec_v2_turnos ORDER BY inicio DESC LIMIT 100',ttl=30)
+        if lista.empty: st.info('Nenhum turno registrado.'); return
+        labels={r['inicio']:f"{_v2_dt(r['inicio']).strftime('%d/%m/%Y %H:%M')} — {get_turno_logico(_v2_dt(r['inicio']))[1]}" for r in lista.to_dict('records')}
+        escolhido=st.selectbox('Turno',list(labels),format_func=labels.get,key='v2turnoescolhido')
+        r=_eco_select('SELECT inicio,fim,abertura,fechamento,fechado_em FROM otec_v2_turnos WHERE inicio=?',[escolhido],ttl=15).iloc[0]; abertura=json.loads(r.abertura)
+        a,b=st.tabs(['Relatório inicial','Relatório final'])
+        with a:
+            st.caption('Fotografia imutável do início do turno, antes de novos apontamentos.')
+            if abertura['parcial']: st.warning('Turno anterior à implantação ou implantação no meio do turno: abertura incompleta, sem inventar dados.')
+            st.markdown('**Preparações recebidas do turno anterior**'); st.dataframe(pd.DataFrame(abertura['programadas']),hide_index=True,use_container_width=True)
+            st.markdown('**Estado inicial das máquinas**'); st.dataframe(pd.DataFrame(abertura['maquinas']),hide_index=True,use_container_width=True)
+            st.download_button('Baixar relatório inicial',_v2_relatorio_texto(abertura,'INICIAL'),'relatorio_inicial.txt','text/plain',key='v2baixaini')
+        with b:
+            fechado=isinstance(r.fechamento,str) and bool(r.fechamento)
+            if fechado: final=json.loads(r.fechamento); st.success(f"Fechado no limite de {_v2_dt(r.fim).strftime('%d/%m %H:%M')}. Gravado em {r.fechado_em}.")
+            else:
+                implant=_v2_dt(_v2_select("SELECT valor FROM otec_v2_meta WHERE chave='implantacao'").iloc[0,0]); final=_eco_cache(('previa_turno',str(r.inicio)),15,lambda:_v2_fechamento(_v2_dt(r.inicio),min(datetime.now(FUSO_BR),_v2_dt(r.fim)),implant)); st.info('Prévia — o turno ainda está aberto.')
+            if final['parcial']: st.warning('Dados parciais a partir da implantação.')
+            for titulo,chave in [('Máquinas no fim do período','maquinas'),('Preparações extras','extras'),('Minutos por situação (tempo de registro)','minutos'),('Eventos do período','eventos')]:
+                st.markdown('**'+titulo+'**'); st.dataframe(pd.DataFrame(final[chave]),hide_index=True,use_container_width=True)
+            st.download_button('Baixar relatório final' if fechado else 'Baixar prévia',_v2_relatorio_texto(final,'FINAL' if fechado else 'PRÉVIA'),'relatorio_final.txt','text/plain',key='v2baixafim')
+    except Exception as exc: st.error(f'Não foi possível gerar os relatórios: {exc}')
+
+
+def _v2_pulso_turno():
+    try: executar_manutencao_periodica()
+    except Exception as exc: st.warning(f'Fechamento pendente, nova tentativa automática: {exc}')
+
+
 # --- ROTEAMENTO DE TELAS ---
 # Navegação nativa: sem query string e sem reload completo do navegador.
 tela = st.session_state['tela_atual']
@@ -17146,6 +17193,13 @@ if (
     and st.session_state.get('operador')
 ):
     renderizar_topbar_usinagem(tela)
+
+if tela in ROTAS_AFIACAO_TOPBAR and st.session_state.get('operador') and st.session_state.get('perfil') != 'centerless':
+    if hasattr(st,'fragment'):
+        st.fragment(run_every="30s")(_v2_pulso_turno)()
+    else:
+        _v2_pulso_turno()
+    _v2_tela_conferencia()
 
 if tela == 'portal': tela_portal()
 elif tela == 'login': tela_login()
