@@ -17041,14 +17041,14 @@ def _v2_tela_conferencia():
     try:
         itens=[p for p in _v2_pendencias() if p['nome']==nome and not p['resposta']]
         for p in itens:
-            g=p['gav']; st.warning(f"{p['maq']} | Confira fisicamente a gaveta {g['Posicao']} — {g['Armario']}. Existe uma OP para esta preparação?")
+            g=p['gav']; _usi_aviso_escuro(f"{p['maq']} | Confira fisicamente a gaveta {g['Posicao']} — {g['Armario']}. Existe uma OP para esta preparação?", tipo="warning")
             st.caption(f"OP registrada no aplicativo: {g['Ordem'] or 'nenhuma'}")
             a,b=st.columns(2)
             if a.button('SIM — tem ordem',key='v2sim'+p['chave'],use_container_width=True):
                 _v2_conferir(p,'SIM'); st.rerun()
             if b.button('NÃO — está vazia',key='v2nao'+p['chave'],use_container_width=True):
                 _v2_conferir(p,'NAO'); st.rerun()
-    except Exception as exc: st.warning(f'Conferência indisponível: {exc}')
+    except Exception as exc: _usi_aviso_escuro(f'Conferência indisponível: {exc}', tipo="warning")
 
 
 def _v2_painel_preset():
@@ -17065,7 +17065,7 @@ def _v2_painel_preset():
             alertas.append({'Prioridade':'URGENTE' if resp=='NAO' or delta is None or delta<=0 else 'ALIMENTAR', 'Máquina':p['maq'],'Armário':g['Armario'],'Gaveta':g['Posicao'],'OP no app':g['Ordem'],'Previsão':p['alvo'].strftime('%d/%m %H:%M') if p['alvo'] else 'Sem horário','Situação':situacao,'Conferência':resp or 'Pendente','Preparador':p['nome']})
         if alertas:
             st.dataframe(pd.DataFrame(alertas).sort_values('Prioridade',ascending=False),hide_index=True,use_container_width=True)
-        else: st.success('Nenhuma gaveta vazia vinculada a preparação pendente.')
+        else: _usi_aviso_escuro('Nenhuma gaveta vazia vinculada a preparação pendente.', tipo="ok")
         for p in pend:
             if not p['resposta'].get('resolvido') and (p['resposta'].get('resposta')=='NAO' or (p['resposta'].get('resposta')=='SIM' and p['vazio'])):
                 if st.button(f"Confirmar regularização física — {p['maq']}",key='v2resolver'+p['chave'],disabled=p['vazio']):
@@ -17081,8 +17081,8 @@ def _v2_painel_preset():
         with st.expander('📦 Próximas entradas / preparações previstas',expanded=False):
             dados=[{'Máquina':p['maq'],'Gaveta':p['gav']['Posicao'],'Armário':p['gav']['Armario'],'OP cadastrada':p['gav']['Ordem'],'Hora prevista':p['alvo'].strftime('%d/%m %H:%M') if p['alvo'] else 'Imediata / sem hora','Preparador':p['nome'],'Status':p['status']} for p in sorted(pend,key=lambda x:x['alvo'] or datetime.now(FUSO_BR))]
             if dados: st.dataframe(pd.DataFrame(dados),hide_index=True,use_container_width=True)
-            else: st.info('Nenhuma preparação pendente com gaveta associada.')
-    except Exception as exc: st.warning(f'Não foi possível atualizar as prioridades: {exc}')
+            else: _usi_aviso_escuro('Nenhuma preparação pendente com gaveta associada.', tipo="info")
+    except Exception as exc: _usi_aviso_escuro(f'Não foi possível atualizar as prioridades: {exc}', tipo="warning")
 
 
 def _v2_painel_extras():
@@ -17092,7 +17092,7 @@ def _v2_painel_extras():
         st.markdown('#### ➕ Preparações adicionadas no próprio turno')
         if extras: st.dataframe(pd.DataFrame(extras),hide_index=True,use_container_width=True)
         else: st.caption('Nenhuma preparação extra identificada desde a implantação do novo controle.')
-    except Exception as exc: st.warning(f'Programação extra indisponível: {exc}')
+    except Exception as exc: _usi_aviso_escuro(f'Programação extra indisponível: {exc}', tipo="warning")
 
 
 def _v2_historico_gavetas():
@@ -17100,7 +17100,7 @@ def _v2_historico_gavetas():
     st.markdown('#### 📦 Movimentações de gavetas — entradas e saídas')
     dias=st.selectbox('Período do histórico',[1,7,30,90],index=1,key='v2histdias',format_func=lambda x:f'Últimos {x} dia(s)')
     df=_eco_cache(('historico_gavetas',dias),30,lambda:_v2_select('SELECT * FROM otec_v2_gavetas WHERE instante>=? ORDER BY instante DESC,id DESC LIMIT 5000',[_v2_iso(datetime.now(FUSO_BR)-timedelta(days=dias))]))
-    if df.empty: st.info('Nenhuma movimentação registrada neste período no novo histórico.'); return
+    if df.empty: _usi_aviso_escuro('Nenhuma movimentação registrada neste período no novo histórico.', tipo="info"); return
     df['Movimento']=df.apply(lambda r:'SAÍDA' if r.op_antes and not r.op_depois else 'ENTRADA' if r.op_depois and not r.op_antes else 'TROCA' if r.op_antes!=r.op_depois else 'EDIÇÃO',axis=1)
     filtro=st.selectbox('Movimento',['Todos','SAÍDA','ENTRADA','TROCA','EDIÇÃO'],key='v2histmov')
     maq=st.text_input('Filtrar gaveta ou OP',key='v2histbusca').strip()
@@ -17121,36 +17121,63 @@ def _v2_relatorio_texto(rel,titulo):
 
 
 def _v2_render_relatorios():
-    if st.session_state.get('perfil')!='adm': st.info('Relatórios de gestão disponíveis para administração.'); return
+    if st.session_state.get('perfil')!='adm': _usi_aviso_escuro('Relatórios de gestão disponíveis para administração.', tipo="info"); return
     try:
         _v2_atualizar_turnos()
         lista=_eco_select('SELECT inicio,fim,fechado_em FROM otec_v2_turnos ORDER BY inicio DESC LIMIT 100',ttl=30)
-        if lista.empty: st.info('Nenhum turno registrado.'); return
+        if lista.empty: _usi_aviso_escuro('Nenhum turno registrado.', tipo="info"); return
         labels={r['inicio']:f"{_v2_dt(r['inicio']).strftime('%d/%m/%Y %H:%M')} — {get_turno_logico(_v2_dt(r['inicio']))[1]}" for r in lista.to_dict('records')}
         escolhido=st.selectbox('Turno',list(labels),format_func=labels.get,key='v2turnoescolhido')
         r=_eco_select('SELECT inicio,fim,abertura,fechamento,fechado_em FROM otec_v2_turnos WHERE inicio=?',[escolhido],ttl=15).iloc[0]; abertura=json.loads(r.abertura)
         a,b=st.tabs(['Relatório inicial','Relatório final'])
         with a:
             st.caption('Fotografia imutável do início do turno, antes de novos apontamentos.')
-            if abertura['parcial']: st.warning('Turno anterior à implantação ou implantação no meio do turno: abertura incompleta, sem inventar dados.')
+            if abertura['parcial']: _usi_aviso_escuro('Turno anterior à implantação ou implantação no meio do turno: abertura incompleta, sem inventar dados.', tipo="warning")
             st.markdown('**Preparações recebidas do turno anterior**'); st.dataframe(pd.DataFrame(abertura['programadas']),hide_index=True,use_container_width=True)
             st.markdown('**Estado inicial das máquinas**'); st.dataframe(pd.DataFrame(abertura['maquinas']),hide_index=True,use_container_width=True)
             st.download_button('Baixar relatório inicial',_v2_relatorio_texto(abertura,'INICIAL'),'relatorio_inicial.txt','text/plain',key='v2baixaini')
         with b:
             fechado=isinstance(r.fechamento,str) and bool(r.fechamento)
-            if fechado: final=json.loads(r.fechamento); st.success(f"Fechado no limite de {_v2_dt(r.fim).strftime('%d/%m %H:%M')}. Gravado em {r.fechado_em}.")
+            if fechado: final=json.loads(r.fechamento); _usi_aviso_escuro(f"Fechado no limite de {_v2_dt(r.fim).strftime('%d/%m %H:%M')}. Gravado em {r.fechado_em}.", tipo="ok")
             else:
-                implant=_v2_dt(_v2_select("SELECT valor FROM otec_v2_meta WHERE chave='implantacao'").iloc[0,0]); final=_eco_cache(('previa_turno',str(r.inicio)),15,lambda:_v2_fechamento(_v2_dt(r.inicio),min(datetime.now(FUSO_BR),_v2_dt(r.fim)),implant)); st.info('Prévia — o turno ainda está aberto.')
-            if final['parcial']: st.warning('Dados parciais a partir da implantação.')
+                implant=_v2_dt(_v2_select("SELECT valor FROM otec_v2_meta WHERE chave='implantacao'").iloc[0,0]); final=_eco_cache(('previa_turno',str(r.inicio)),15,lambda:_v2_fechamento(_v2_dt(r.inicio),min(datetime.now(FUSO_BR),_v2_dt(r.fim)),implant)); _usi_aviso_escuro('Prévia — o turno ainda está aberto.', tipo="info")
+            if final['parcial']: _usi_aviso_escuro('Dados parciais a partir da implantação.', tipo="warning")
             for titulo,chave in [('Máquinas no fim do período','maquinas'),('Preparações extras','extras'),('Minutos por situação (tempo de registro)','minutos'),('Eventos do período','eventos')]:
                 st.markdown('**'+titulo+'**'); st.dataframe(pd.DataFrame(final[chave]),hide_index=True,use_container_width=True)
             st.download_button('Baixar relatório final' if fechado else 'Baixar prévia',_v2_relatorio_texto(final,'FINAL' if fechado else 'PRÉVIA'),'relatorio_final.txt','text/plain',key='v2baixafim')
-    except Exception as exc: st.error(f'Não foi possível gerar os relatórios: {exc}')
+    except Exception as exc: _usi_aviso_escuro(f'Não foi possível gerar os relatórios: {exc}', tipo="error")
 
 
 def _v2_pulso_turno():
     try: executar_manutencao_periodica()
-    except Exception as exc: st.warning(f'Fechamento pendente, nova tentativa automática: {exc}')
+    except Exception as exc: _usi_aviso_escuro(f'Fechamento pendente, nova tentativa automática: {exc}', tipo="warning")
+
+
+# Tema dos avisos nativos do Streamlit (Afiação e Usinagem).
+# Mantém os campos de entrada e as demais cores do aplicativo intactos.
+st.markdown("""
+<style>
+.stApp [data-testid="stAlert"],
+.stApp [data-testid="stAlertContainer"],
+.stApp [data-testid="stAlert"] [data-baseweb="notification"],
+.stApp [data-testid="stAlertContainer"] [data-baseweb="notification"] {
+    background: #171923 !important;
+    background-color: #171923 !important;
+    color: #F4F4F5 !important;
+    border: 1px solid #343847 !important;
+    border-radius: 11px !important;
+}
+.stApp [data-testid="stAlert"] *,
+.stApp [data-testid="stAlertContainer"] * {
+    color: #F4F4F5 !important;
+    -webkit-text-fill-color: #F4F4F5 !important;
+}
+.stApp [data-testid="stAlert"] p,
+.stApp [data-testid="stAlertContainer"] p {
+    background: transparent !important;
+}
+</style>
+""", unsafe_allow_html=True)
 
 
 # --- ROTEAMENTO DE TELAS ---
