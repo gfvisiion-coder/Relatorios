@@ -15256,8 +15256,8 @@ def tela_historico():
 
 def tela_relatorio():
     botao_navegar("⬅️ Voltar à Central", 'hub_relatorios')
-    st.markdown("#### 📋 Relatórios de abertura e fechamento de turno")
-    st.caption("Horários oficiais: 06:30 • 14:30 • 22:30. Os apontamentos não são apagados na virada.")
+    st.markdown("#### 📋 Central de relatórios de turno")
+    st.caption("Inicial, final e detalhado • Prontos para WhatsApp • Fechamentos: 06:30, 14:30 e 22:30.")
     _v2_render_relatorios()
 
 
@@ -17287,14 +17287,254 @@ def _v2_historico_gavetas():
     st.download_button('Baixar movimentações',df.to_csv(index=False,sep=';').encode('utf-8-sig'),'movimentacoes_armarios.csv','text/csv',key='v2histdownload')
 
 
-def _v2_relatorio_texto(rel,titulo):
-    linhas=[f'OTEC — RELATÓRIO {titulo}',f"{rel.get('data','')} {rel.get('turno','')} | {rel.get('inicio','')} {rel.get('ate','')}"]
-    if rel.get('parcial'): linhas.append('ATENÇÃO: período parcial (implantação no decorrer do turno).')
-    for chave, nome in [('programadas','PREPARAÇÕES RECEBIDAS'),('maquinas','ESTADO DAS MÁQUINAS'),('extras','PREPARAÇÕES EXTRAS'),('minutos','MINUTOS POR SITUAÇÃO'),('eventos','APONTAMENTOS')]:
-        if chave not in rel: continue
-        linhas += ['',nome]
-        linhas += [' | '.join(f'{k}: {v}' for k,v in item.items()) for item in rel[chave]] or ['Nenhum registro.']
+def _rel_wpp_val(v):
+    if v is None: return ''
+    t = ' '.join(str(v).split())
+    return '' if t.lower() in ('nan','none','nat','null','--','-') else t
+
+
+def _rel_wpp_hora(v, data=False):
+    try: return _v2_dt(v).strftime('%d/%m %H:%M' if data else '%H:%M')
+    except (TypeError, ValueError): return _rel_wpp_val(v) or '—'
+
+
+def _rel_wpp_min(v):
+    try: m = max(0, int(round(float(v))))
+    except (ValueError, TypeError, OverflowError): return '—'
+    return f'{m//60}h{m%60:02d}min' if m >= 60 else f'{m}min'
+
+
+def _rel_wpp_tag(status, nome):
+    m = re.search(r'\['+re.escape(nome)+r'\s*:\s*([^\]]+)\]', str(status), re.I)
+    return _rel_wpp_val(m.group(1)) if m else ''
+
+
+def _rel_wpp_preparador(status):
+    return _rel_wpp_tag(status,'Prep') or _rel_wpp_tag(status,'Prep. Sugerido')
+
+
+def _rel_wpp_agenda(status):
+    m = re.search(r'\[AGENDADO:\s*(\d{1,2}:\d{2})\s*\]|AGENDADA\s+PARA\s+(\d{1,2}:\d{2})', str(status),re.I)
+    return (m.group(1) or m.group(2)) if m else ''
+
+
+def _rel_wpp_status(status):
+    # Preserva todos os detalhes registrados, mas troca tags internas por texto legível.
+    txt = _rel_wpp_val(status)
+    txt = re.sub(r'\[([^\[\]]+)\]',r' · \1',txt)
+    return re.sub(r'\s{2,}',' ',txt).strip() or 'Sem status informado'
+
+
+def _rel_wpp_linha_maquina(r):
+    stt = _rel_wpp_val(r.get('Status'))
+    h = _rel_wpp_agenda(stt) or _rel_wpp_val(r.get('Hora informada',r.get('Hora')))
+    return f"• {r.get('Máquina',r.get('Maquina','—'))}" + (f' | {h}' if h else '') + f' — {_rel_wpp_status(stt)}'
+
+
+def _rel_wpp_cabecalho(rel,titulo):
+    ini = _rel_wpp_hora(rel.get('inicio'), True)
+    fim = _rel_wpp_hora(rel.get('ate') or rel.get('fim'),True)
+    linhas = ['🏭 *AFIAÇÃO E RETÍFICA | OTEC*',f'📋 *{titulo}*',f"📅 {rel.get('data','')}  |  {rel.get('turno','')}",f'🕒 {ini} → {fim}']
+    if rel.get('parcial'): linhas.append('⚠️ Dados parciais desde a implantação do novo histórico.')
+    return linhas
+
+
+def _rel_wpp_resumo(linhas, maquinas):
+    categorias = {'producao':0,'preparacao':0,'aguardando':0,'parada':0,'manutencao':0,'ajuste':0,'outros':0}
+    grupos = {}
+    for r in maquinas:
+        stt = r.get('Status','')
+        cat = _classificar_status_home(stt)
+        if _classificar_preparacao_home(stt)=='aguardando': cat='aguardando'
+        if cat not in categorias: cat='outros'
+        categorias[cat] += 1
+        grupos.setdefault(cat,[]).append(r)
+    linhas += ['', '📊 *PANORAMA DAS MÁQUINAS*',f"🟢 Produzindo: {categorias['producao']+categorias['aguardando']} (inclui programadas/aguardando)",f"🟠 Setup ativo: {categorias['preparacao']} | Aguardando: {categorias['aguardando']}",f"🔴 Paradas: {categorias['parada']} | 🟣 Manutenção: {categorias['manutencao']}",f"🔧 Ajustes: {categorias['ajuste']} | Outros: {categorias['outros']}",f'Base registrada: {len(maquinas)} máquinas']
+    for cat,titulo in [('parada','🔴 PARADAS'),('manutencao','🟣 MANUTENÇÃO'),('ajuste','🔧 AJUSTES'),('preparacao','🟠 SETUPS EM ANDAMENTO'),('aguardando','🟡 PROGRAMAÇÕES / REPASSE')]:
+        linhas += ['',f'*{titulo}*']
+        for setor in ('RTF','AFC','OUTROS'):
+            rows=[r for r in grupos.get(cat,[]) if (str(r.get('Máquina','')).split(' ')[0] if str(r.get('Máquina','')).startswith(('RTF ','AFC ')) else 'OUTROS')==setor]
+            if rows:
+                linhas.append(f"_{'Retíficas' if setor=='RTF' else 'Afiadoras' if setor=='AFC' else 'Outras máquinas'}_")
+                linhas.extend(_rel_wpp_linha_maquina(r) for r in rows)
+        if not grupos.get(cat): linhas.append('Nenhuma registrada.')
+
+
+def _rel_wpp_ciclos(abertura, rel):
+    # Reconstrói apenas os ciclos do turno selecionado, sem consultar o banco.
+    # Tempos calculados com os instantes gravados, inclusive na virada de dia.
+    ini = _v2_dt(rel['inicio']); fim = _v2_dt(rel['ate'])
+    ciclos, ativos = [], {}
+    def novo(maq, status, quando, herdado=False):
+        return {'maq':maq,'herdado':herdado,'inicio':None,'agenda':[], 'nomes':[], 'repasse':[], 'status':status,'primeiro':quando,'fim':None,'resultado':'Em andamento','desde':None,'segmentos':[],'ativo_desde':None,'tempo_ativo':0.0,'inicio_conhecido':True,'alvo':None,'alvo_inicio':None}
+    def atualizar(c,status,quando,herdado=False):
+        c['status']=status
+        agenda=_rel_wpp_agenda(status)
+        if agenda and (not c['agenda'] or c['agenda'][-1]!=agenda):
+            c['agenda'].append(agenda)
+            # Só calcula espera quando a data está explícita ou a previsão está no próprio turno.
+            try:
+                hora, alvo=_resolver_agendamento_status(status,quando)
+                if alvo is not None and (_extrair_data_agendamento(status) is not None or ini<=alvo<ini+timedelta(hours=8)):
+                    c['alvo']=alvo
+                else: c['alvo']=None
+            except Exception: c['alvo']=None
+        tipo=_classificar_preparacao_home(status)
+        nome=_rel_wpp_preparador(status)
+        if tipo=='ativa' and c['ativo_desde'] is None: c['ativo_desde']=quando
+        elif tipo!='ativa' and c['ativo_desde'] is not None:
+            c['tempo_ativo']+=(quando-c['ativo_desde']).total_seconds()/60; c['ativo_desde']=None
+        if tipo=='ativa':
+            if c['inicio'] is None:
+                c['inicio']=quando; c['desde']=quando
+                c['inicio_conhecido']=not herdado; c['alvo_inicio']=c['alvo']
+                if nome: c['nomes'].append(nome)
+                else: c['desde']=None
+            elif nome and (not c['nomes'] or nome!=c['nomes'][-1]):
+                if c['nomes'] and c['desde'] is not None:
+                    c['segmentos'].append((c['nomes'][-1],c['desde'],quando))
+                    c['repasse'].append(f'{quando:%H:%M} — {c["nomes"][-1]} → {nome}')
+                c['nomes'].append(nome); c['desde']=quando
+        elif c['inicio'] is not None and c['desde'] is not None:
+            # Uma nova espera não deve ser somada como setup ativo.
+            if c['nomes']: c['segmentos'].append((c['nomes'][-1],c['desde'],quando))
+            c['desde']=None
+        if tipo=='ativa' and c['desde'] is None and nome: c['desde']=quando
+    def fechar(c,quando,resultado,status_final=''):
+        c['fim']=quando; c['resultado']=resultado; c['status_final']=status_final
+        if c['ativo_desde'] is not None: c['tempo_ativo']+=(quando-c['ativo_desde']).total_seconds()/60
+        if c['desde'] is not None and c['nomes']: c['segmentos'].append((c['nomes'][-1],c['desde'],quando))
+        ciclos.append(c)
+    for r in abertura.get('maquinas',[]):
+        status=r.get('Status',''); maq=r.get('Máquina','')
+        if maq and _classificar_preparacao_home(status):
+            c=novo(maq,status,ini,True); atualizar(c,status,ini,True); ativos[maq]=c
+    for r in sorted(rel.get('eventos',[]),key=lambda r:(str(r.get('instante','')),int(r.get('id') or 0))):
+        if r.get('origem')=='BASE MIGRADA': continue
+        maq=r.get('Maquina',''); status=r.get('Status','')
+        if not maq: continue
+        try: quando=_v2_dt(r['instante'])
+        except (KeyError,ValueError,TypeError): continue
+        if quando<ini or quando>=fim: continue
+        tipo=_classificar_preparacao_home(status)
+        c=ativos.get(maq)
+        if tipo:
+            if c is None: c=novo(maq,status,quando); ativos[maq]=c
+            atualizar(c,status,quando)
+        elif c is not None:
+            cat=_classificar_status_home(status)
+            if cat=='producao': resultado='Máquina liberada' if c['inicio'] is not None else 'Saiu da programação (sem início registrado)'
+            elif cat in ('parada','manutencao','ajuste'): resultado='Interrompido — '+{'parada':'parada','manutencao':'manutenção','ajuste':'ajuste'}[cat]
+            else: resultado='Mudança de status'
+            fechar(c,quando,resultado,status); ativos.pop(maq,None)
+    for c in ativos.values():
+        fechar(c,fim,'Em andamento' if _classificar_preparacao_home(c['status'])=='ativa' else 'Aguardando / repasse')
+    return sorted(ciclos,key=lambda c:(c['maq'],c['primeiro']))
+
+
+def _rel_wpp_ciclos_linhas(ciclos, detalhado=False):
+    linhas=[]
+    for prefixo,titulo in [('RTF','RETÍFICAS'),('AFC','AFIADORAS'),('OUTROS','OUTRAS MÁQUINAS')]:
+        grupo=[c for c in ciclos if (c['maq'].split(' ')[0] if c['maq'].startswith(('RTF ','AFC ')) else 'OUTROS')==prefixo]
+        linhas += ['',f'*{titulo}*']
+        if not grupo: linhas.append('Nenhuma preparação registrada.'); continue
+        for c in grupo:
+            linhas.append(f"• *{c['maq']}* — {c['resultado']}")
+            if c['agenda']: linhas.append('  Programação: '+' → '.join(c['agenda'])+(' (adiamentos)' if len(c['agenda'])>1 else ''))
+            if c['herdado']: linhas.append('  Recebida do turno anterior.')
+            if c['inicio'] is not None:
+                linhas.append('  Início: '+(c['inicio'].strftime('%H:%M') if c['inicio_conhecido'] else 'antes do turno (hora original não confirmada)'))
+                if c['resultado'] not in ('Em andamento','Aguardando / repasse'): linhas.append(f"  Encerramento do registro: {c['fim']:%H:%M}")
+            if c['nomes']: linhas.append('  Preparador(es): '+' → '.join(c['nomes']))
+            elif _rel_wpp_preparador(c['status']): linhas.append('  Responsável informado: '+_rel_wpp_preparador(c['status']))
+            if detalhado:
+                if c['inicio'] is not None:
+                    linhas.append('  Tempo ativo neste turno: '+_rel_wpp_min(c['tempo_ativo']))
+                    if c['inicio_conhecido'] and c['alvo_inicio'] is not None:
+                        linhas.append('  Espera após previsão: '+_rel_wpp_min((c['inicio']-c['alvo_inicio']).total_seconds()/60))
+                for rep in c['repasse']: linhas.append('  Repasse: '+rep)
+                for nome,de,ate in c['segmentos']:
+                    linhas.append(f'  {nome}: {de:%H:%M}–{ate:%H:%M} ({_rel_wpp_min((ate-de).total_seconds()/60)})')
+                if c['inicio'] is not None and not c['segmentos']: linhas.append('  Tempo individual não confirmado (sem responsável registrado).')
+                linhas.append('  Último status do setup: '+_rel_wpp_status(c['status']))
+                if c.get('status_final'): linhas.append('  Status após setup: '+_rel_wpp_status(c['status_final']))
+    return linhas
+
+
+def _v2_relatorio_texto(rel,titulo,abertura=None):
+    linhas=_rel_wpp_cabecalho(rel,titulo)
+    _rel_wpp_resumo(linhas,rel.get('maquinas',[]))
+    if 'programadas' in rel:
+        linhas += ['', f"📥 *PREPARAÇÕES RECEBIDAS:* {len(rel['programadas'])}"]
+    if 'eventos' in rel:
+        linhas += ['', '➕ *PREPARAÇÕES EXTRAS DO TURNO*']
+        linhas += [f"• {r.get('Máquina','')} | {r.get('Incluída às','')} — {_rel_wpp_status(r.get('Preparação',''))} | Por: {r.get('Incluída por','')}" for r in rel.get('extras',[])] or ['Nenhuma registrada.']
+        linhas += ['', '⏱️ *PARADAS E MANUTENÇÕES NO TURNO*']
+        interrupcoes=[]
+        for r in rel.get('minutos',[]):
+            partes=[rotulo+': '+_rel_wpp_min(r.get(k)) for k,rotulo in [('parada','Parada'),('manutencao','Manutenção'),('ajuste','Ajuste')] if r.get(k) and float(r[k])>0]
+            if partes: interrupcoes.append(f"• {r.get('Máquina','—')} — "+' | '.join(partes))
+        linhas += interrupcoes or ['Nenhum tempo de interrupção registrado.']
+        linhas += ['', '⚡ *OCORRÊNCIAS DE ENERGIA*']
+        energia=[r for r in rel['eventos'] if r.get('origem')!='BASE MIGRADA' and 'ENERGIA' in _v2_norm(r.get('Status',''))]
+        # A mesma ocorrência pode ser registrada em várias máquinas.
+        ocorrencias=list(dict.fromkeys((_rel_wpp_val(r.get('Hora')) or _rel_wpp_hora(r.get('instante')), _rel_wpp_val(r.get('Status')).split('[')[0].strip()) for r in energia))
+        linhas += [f'• {h} — {status}' for h,status in ocorrencias] or ['Nenhuma registrada.']
+        linhas += ['', '🛠️ *PREPARAÇÕES E REPASSES*'] + _rel_wpp_ciclos_linhas(_rel_wpp_ciclos(abertura or {},rel))
+    linhas += ['', '_OTEC • Afiação Digital_']
     return '\n'.join(linhas)
+
+
+def _v2_relatorio_detalhado(abertura,rel,fechado,completo=True):
+    linhas=_rel_wpp_cabecalho(rel,'RELATÓRIO DETALHADO' if fechado else 'RELATÓRIO DETALHADO — PRÉVIA')
+    linhas += ['', '⏱️ *TEMPOS DE SETUP E REPASSES*','Tempos dentro do turno, conforme instantes registrados no sistema.']
+    ciclos=_rel_wpp_ciclos(abertura,rel)
+    linhas += _rel_wpp_ciclos_linhas(ciclos,True)
+    relevantes={c['maq'] for c in ciclos}
+    relevantes.update(r.get('Maquina') for r in rel.get('eventos',[]) if r.get('origem')!='BASE MIGRADA')
+    linhas += ['', '📊 *TEMPO POR MÁQUINA / SITUAÇÃO*']
+    rotulos={'producao':'Produção','preparacao':'Setup','aguardando':'Aguardando','ajuste':'Ajuste','parada':'Parada','manutencao':'Manutenção','outros':'Outros'}
+    tempos_exibidos=0
+    for r in rel.get('minutos',[]):
+        if not completo and r.get('Máquina') not in relevantes and not any(r.get(k) for k in ('preparacao','aguardando','ajuste','parada','manutencao','outros')): continue
+        tempos_exibidos+=1
+        tempos=['%s: %s'%(rotulos.get(k,k),_rel_wpp_min(v)) for k,v in r.items() if k!='Máquina' and v is not None]
+        linhas.append(f"• {r.get('Máquina','—')} — "+(' | '.join(tempos) or 'Sem tempo registrado'))
+    if not tempos_exibidos: linhas.append('Nenhum tempo de ocorrência registrado.')
+    if completo: linhas += ['', '📝 *APONTAMENTOS DO TURNO*']
+    for r in (rel.get('eventos',[]) if completo else []):
+        if r.get('origem')=='BASE MIGRADA': continue
+        h=_rel_wpp_hora(r.get('instante')); informado=_rel_wpp_val(r.get('Hora'))
+        linhas.append(f"• {h} | {r.get('Maquina','—')} — {_rel_wpp_status(r.get('Status'))}"+(f" | Hora informada: {informado}" if informado and informado!=h else '')+(f" | Registrado por: {r['Operador']}" if _rel_wpp_val(r.get('Operador')) else ''))
+    if completo and not any(r.get('origem')!='BASE MIGRADA' for r in rel.get('eventos',[])): linhas.append('Nenhum apontamento no período.')
+    linhas += ['', '📌 *SITUAÇÃO PARA O PRÓXIMO TURNO*']
+    linhas += [_rel_wpp_linha_maquina(r) for r in rel.get('maquinas',[]) if _classificar_status_home(r.get('Status',''))!='producao'] or ['Nenhuma pendência registrada.']
+    linhas += ['', '_OTEC • Afiação Digital_']
+    return '\n'.join(linhas)
+
+
+def _rel_wpp_copiar(texto, chave, nome):
+    # O navegador copia o texto original (incluindo * e _ do WhatsApp).
+    # Não executa rerun nem acessa o Turso ao copiar.
+    seguro=html.escape(texto,quote=False)
+    components.html('''<!doctype html><html lang="pt-BR"><meta charset="utf-8"><style>
+    *{box-sizing:border-box}body{margin:0;color:#f4f4f5;background:transparent;font:14px system-ui,sans-serif}
+    .wrap{padding:14px;background:#15151f;border:1px solid #373344;border-radius:14px}
+    .bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+    button{cursor:pointer;border:0;border-radius:10px;padding:12px 16px;color:white;background:linear-gradient(120deg,#7950e9,#5935c9);font:600 13px system-ui}
+    button:focus-visible,textarea:focus-visible{outline:2px solid #5eead4;outline-offset:2px}
+    #msg{font-size:12px;color:#5eead4;flex:1;min-width:130px}
+    textarea{display:block;width:100%;height:320px;border:1px solid #373344;background:#0c0d14;color:#eee;border-radius:10px;resize:none;padding:13px;font:13px/1.55 system-ui;white-space:pre-wrap;overflow:auto}
+    .hint{font-size:11px;color:#aaa9bb;margin:9px 0 0}
+    @media(max-width:420px){button{width:100%}textarea{font-size:14px}}
+    </style><div class="wrap"><div class="bar"><button id="copy" type="button">📋 Copiar relatório para WhatsApp</button><span id="msg" role="status" aria-live="polite"></span></div><textarea id="report" readonly aria-label="Texto do relatório">'''+seguro+'''</textarea><div class="hint">O texto mantém os negritos (*), separações e emojis ao colar no WhatsApp. Se a cópia automática falhar, selecione e copie o texto.</div></div><script>
+    const area=document.getElementById('report'),msg=document.getElementById('msg');
+    document.getElementById('copy').addEventListener('click',async()=>{
+      let ok=false;try{if(navigator.clipboard && window.isSecureContext){await navigator.clipboard.writeText(area.value);ok=true;}}catch(e){}
+      if(!ok){area.focus();area.select();area.setSelectionRange(0,area.value.length);try{ok=document.execCommand('copy');}catch(e){}}
+      msg.textContent=ok?'✓ Copiado! Cole no WhatsApp.':'Texto selecionado. Use Copiar no celular ou Ctrl+C.';
+    });</script></html>''',height=510,scrolling=True)
+    st.download_button('📥 Baixar texto (.txt)',texto,file_name=nome,mime='text/plain',key=chave+'_txt')
 
 
 def _v2_render_relatorios():
@@ -17306,22 +17546,32 @@ def _v2_render_relatorios():
         labels={r['inicio']:f"{_v2_dt(r['inicio']).strftime('%d/%m/%Y %H:%M')} — {get_turno_logico(_v2_dt(r['inicio']))[1]}" for r in lista.to_dict('records')}
         escolhido=st.selectbox('Turno',list(labels),format_func=labels.get,key='v2turnoescolhido')
         r=_eco_select('SELECT inicio,fim,abertura,fechamento,fechado_em FROM otec_v2_turnos WHERE inicio=?',[escolhido],ttl=15).iloc[0]; abertura=json.loads(r.abertura)
-        a,b=st.tabs(['Relatório inicial','Relatório final'])
-        with a:
-            st.caption('Fotografia imutável do início do turno, antes de novos apontamentos.')
-            if abertura['parcial']: _usi_aviso_escuro('Turno anterior à implantação ou implantação no meio do turno: abertura incompleta, sem inventar dados.', tipo="warning")
-            st.markdown('**Preparações recebidas do turno anterior**'); st.dataframe(pd.DataFrame(abertura['programadas']),hide_index=True,use_container_width=True)
-            st.markdown('**Estado inicial das máquinas**'); st.dataframe(pd.DataFrame(abertura['maquinas']),hide_index=True,use_container_width=True)
-            st.download_button('Baixar relatório inicial',_v2_relatorio_texto(abertura,'INICIAL'),'relatorio_inicial.txt','text/plain',key='v2baixaini')
-        with b:
-            fechado=isinstance(r.fechamento,str) and bool(r.fechamento)
-            if fechado: final=json.loads(r.fechamento); _usi_aviso_escuro(f"Fechado no limite de {_v2_dt(r.fim).strftime('%d/%m %H:%M')}. Gravado em {r.fechado_em}.", tipo="ok")
-            else:
-                implant=_v2_dt(_v2_select("SELECT valor FROM otec_v2_meta WHERE chave='implantacao'").iloc[0,0]); final=_eco_cache(('previa_turno',str(r.inicio)),15,lambda:_v2_fechamento(_v2_dt(r.inicio),min(datetime.now(FUSO_BR),_v2_dt(r.fim)),implant)); _usi_aviso_escuro('Prévia — o turno ainda está aberto.', tipo="info")
-            if final['parcial']: _usi_aviso_escuro('Dados parciais a partir da implantação.', tipo="warning")
-            for titulo,chave in [('Máquinas no fim do período','maquinas'),('Preparações extras','extras'),('Minutos por situação (tempo de registro)','minutos'),('Eventos do período','eventos')]:
-                st.markdown('**'+titulo+'**'); st.dataframe(pd.DataFrame(final[chave]),hide_index=True,use_container_width=True)
-            st.download_button('Baixar relatório final' if fechado else 'Baixar prévia',_v2_relatorio_texto(final,'FINAL' if fechado else 'PRÉVIA'),'relatorio_final.txt','text/plain',key='v2baixafim')
+        modo=st.radio('Tipo de relatório',['Inicial','Final / prévia','Detalhado'],index=1,horizontal=True,key='v2relatorio_modo')
+        if modo=='Inicial':
+            st.caption('Fotografia do início do turno, preservada no histórico.')
+            if abertura.get('parcial'): _usi_aviso_escuro('Abertura parcial: implantação durante o turno.', tipo="warning")
+            _rel_wpp_copiar(_v2_relatorio_texto(abertura,'RELATÓRIO INICIAL'),'v2ini','relatorio_inicial.txt')
+            with st.expander('📊 Ver tabelas do início do turno'):
+                st.markdown('**Preparações recebidas**'); st.dataframe(pd.DataFrame(abertura.get('programadas',[])),hide_index=True,use_container_width=True)
+                st.markdown('**Máquinas**'); st.dataframe(pd.DataFrame(abertura.get('maquinas',[])),hide_index=True,use_container_width=True)
+            return
+        fechado=isinstance(r.fechamento,str) and bool(r.fechamento)
+        if fechado:
+            final=json.loads(r.fechamento); _usi_aviso_escuro(f"Turno fechado às {_v2_dt(r.fim).strftime('%d/%m %H:%M')}.", tipo="ok")
+        else:
+            implant=_v2_dt(_eco_select("SELECT valor FROM otec_v2_meta WHERE chave='implantacao'",ttl=300).iloc[0,0]); final=_eco_cache(('previa_turno',str(r.inicio)),15,lambda:_v2_fechamento(_v2_dt(r.inicio),min(datetime.now(FUSO_BR),_v2_dt(r.fim)),implant))
+            _usi_aviso_escuro(f"Prévia até {_rel_wpp_hora(final.get('ate'),True)}. Fechamento automático às {_v2_dt(r.fim).strftime('%H:%M')}.", tipo="info")
+        if final.get('parcial'): _usi_aviso_escuro('Dados parciais desde a implantação.', tipo="warning")
+        if modo=='Detalhado':
+            completo=st.checkbox('Incluir todos os apontamentos e tempos de todas as máquinas',value=False,key='v2det_completo')
+            texto=_v2_relatorio_detalhado(abertura,final,fechado,completo); chave='v2det'; nome='relatorio_detalhado.txt'
+        else:
+            texto=_v2_relatorio_texto(final,'RELATÓRIO FINAL' if fechado else 'RELATÓRIO — PRÉVIA DO TURNO',abertura); chave='v2fim'; nome='relatorio_final.txt' if fechado else 'relatorio_previa.txt'
+        _rel_wpp_copiar(texto,chave,nome)
+        with st.expander('📊 Ver tabelas e dados do turno'):
+            for titulo,chave in [('Máquinas no fim do período','maquinas'),('Preparações extras','extras'),('Minutos por situação','minutos'),('Eventos do período','eventos')]:
+                st.markdown('**'+titulo+'**'); st.dataframe(pd.DataFrame(final.get(chave,[])),hide_index=True,use_container_width=True)
+        st.caption('Ausências da equipe não foram armazenadas nas fotografias históricas; consulte a aba Equipe para a situação atual.')
     except Exception as exc: _usi_aviso_escuro(f'Não foi possível gerar os relatórios: {exc}', tipo="error")
 
 
