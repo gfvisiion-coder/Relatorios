@@ -1,4 +1,4 @@
-# OTEC — versão econômica: cache compartilhado, consultas indexadas e snapshots compactos.
+# Afiação Digital — versão econômica: cache compartilhado, consultas indexadas e snapshots compactos.
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -7799,7 +7799,7 @@ def tela_portal():
                     AFIAÇÃO DIGITAL
                 </div>
                 <div style="font-size:12px;color:#A1A1AA;margin-top:8px;line-height:1.6;">
-                    Afiação, Retífica, Pré-Set, OTEC, Centerless, programação e relatórios.
+                    Afiação, Retífica, Pré-Set, Centerless, programação e relatórios.
                 </div>
                 <div style="margin-top:22px;color:#A78BFA;font-size:11px;font-weight:900;">
                     AMBIENTE ATUAL
@@ -17334,7 +17334,7 @@ def _rel_wpp_linha_maquina(r):
 def _rel_wpp_cabecalho(rel,titulo):
     ini = _rel_wpp_hora(rel.get('inicio'), True)
     fim = _rel_wpp_hora(rel.get('ate') or rel.get('fim'),True)
-    linhas = ['🏭 *AFIAÇÃO E RETÍFICA | OTEC*',f'📋 *{titulo}*',f"📅 {rel.get('data','')}  |  {rel.get('turno','')}",f'🕒 {ini} → {fim}']
+    linhas = ['🏭 *AFIAÇÃO DIGITAL*',f'📋 *{titulo}*',f"📅 {rel.get('data','')}  |  {rel.get('turno','')}",f'🕒 {ini} → {fim}']
     if rel.get('parcial'): linhas.append('⚠️ Dados parciais desde a implantação do novo histórico.')
     return linhas
 
@@ -17461,6 +17461,54 @@ def _rel_wpp_ciclos_linhas(ciclos, detalhado=False):
     return linhas
 
 
+def _rel_wpp_formatar(linhas):
+    """Formatação textual para WhatsApp; não altera dados nem acessa o banco."""
+    saida = []
+
+    def espaco():
+        if saida and saida[-1] != '':
+            saida.append('')
+
+    for original in linhas:
+        linha = str(original).rstrip()
+        if not linha.strip():
+            espaco()
+            continue
+        # Títulos de seção e setor ganham respiro; o cabeçalho permanece compacto.
+        titulo_secao = (not linha.startswith(('•', '  ', '🏭', '📋', '📅', '🕒'))
+                        and (linha.startswith('*') and linha.endswith('*')
+                             or (' *' in linha and linha.endswith('*'))))
+        setor = linha in ('_Retíficas_', '_Afiadoras_', '_Outras máquinas_')
+        if titulo_secao or setor:
+            espaco()
+            saida.append(linha)
+            espaco()
+        elif linha.startswith('• '):
+            # Uma linha em branco entre máquinas, inclusive no relatório detalhado.
+            espaco()
+            # Coloca os detalhes longos em linhas menores, sem ocultar nenhum campo.
+            partes = linha.split(' · ')
+            primeira = partes[0]
+            if not primeira.startswith('• *'):
+                primeira = re.sub(r'^(• )([^|—]+?)(?=\s+[|—])',
+                                  lambda m: m.group(1) + '*' + m.group(2).rstrip() + '*',
+                                  primeira, count=1)
+            saida.append(primeira)
+            grupo = ''
+            for campo in partes[1:]:
+                candidato = grupo + ' | ' + campo if grupo else campo
+                if grupo and len(candidato) > 68:
+                    saida.append('  ' + grupo)
+                    grupo = campo
+                else:
+                    grupo = candidato
+            if grupo:
+                saida.append('  ' + grupo)
+        else:
+            saida.append(linha)
+    return '\n'.join(saida).strip()
+
+
 def _v2_relatorio_texto(rel,titulo,abertura=None):
     linhas=_rel_wpp_cabecalho(rel,titulo)
     _rel_wpp_resumo(linhas,rel.get('maquinas',[]))
@@ -17481,8 +17529,8 @@ def _v2_relatorio_texto(rel,titulo,abertura=None):
         ocorrencias=list(dict.fromkeys((_rel_wpp_val(r.get('Hora')) or _rel_wpp_hora(r.get('instante')), _rel_wpp_val(r.get('Status')).split('[')[0].strip()) for r in energia))
         linhas += [f'• {h} — {status}' for h,status in ocorrencias] or ['Nenhuma registrada.']
         linhas += ['', '🛠️ *PREPARAÇÕES E REPASSES*'] + _rel_wpp_ciclos_linhas(_rel_wpp_ciclos(abertura or {},rel))
-    linhas += ['', '_OTEC • Afiação Digital_']
-    return '\n'.join(linhas)
+    linhas += ['', '_Afiação Digital_']
+    return _rel_wpp_formatar(linhas)
 
 
 def _v2_relatorio_detalhado(abertura,rel,fechado,completo=True):
@@ -17509,8 +17557,8 @@ def _v2_relatorio_detalhado(abertura,rel,fechado,completo=True):
     if completo and not any(r.get('origem')!='BASE MIGRADA' for r in rel.get('eventos',[])): linhas.append('Nenhum apontamento no período.')
     linhas += ['', '📌 *SITUAÇÃO PARA O PRÓXIMO TURNO*']
     linhas += [_rel_wpp_linha_maquina(r) for r in rel.get('maquinas',[]) if _classificar_status_home(r.get('Status',''))!='producao'] or ['Nenhuma pendência registrada.']
-    linhas += ['', '_OTEC • Afiação Digital_']
-    return '\n'.join(linhas)
+    linhas += ['', '_Afiação Digital_']
+    return _rel_wpp_formatar(linhas)
 
 
 def _rel_wpp_copiar(texto, chave, nome):
