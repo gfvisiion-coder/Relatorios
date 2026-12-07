@@ -209,25 +209,39 @@ def _eco_invalidar():
 
 
 def _eco_cache(chave, ttl, carregar, analitico=False):
-    # Single-flight por processo: várias sessões não repetem a mesma consulta.
+    # Single-flight por chave, não uma trava global para relatórios e operação.
     cache = _runtime_db_cache()
+    nome_cache = 'eco_analiticos' if analitico else 'eco_leituras'
+    id_trava = (nome_cache, chave)
     with cache['lock']:
-        trava = cache.setdefault('eco_lock',threading.RLock())
-    with trava:
+        itens = cache.setdefault(nome_cache, {})
+        item = itens.get(chave)
+        if item and time.monotonic() - item[0] < ttl:
+            return copy.deepcopy(item[1])
+        travas = cache.setdefault('eco_travas_chave_v2', {})
+        entrada = travas.setdefault(id_trava, [threading.RLock(), 0])
+        entrada[1] += 1
+    try:
+        with entrada[0]:
+            with cache['lock']:
+                itens = cache.setdefault(nome_cache, {})
+                geracao = cache.get('eco_geracao', 0)
+                item = itens.get(chave)
+                if item and time.monotonic() - item[0] < ttl:
+                    return copy.deepcopy(item[1])
+            valor = carregar()
+            with cache['lock']:
+                if geracao == cache.get('eco_geracao', 0):
+                    itens = cache.setdefault(nome_cache, {})
+                    if len(itens) >= 128:
+                        itens.pop(next(iter(itens)))
+                    itens[chave] = (time.monotonic(), copy.deepcopy(valor))
+            return valor
+    finally:
         with cache['lock']:
-            nome_cache='eco_analiticos' if analitico else 'eco_leituras'
-            itens = cache.setdefault(nome_cache,{})
-            geracao = cache.get('eco_geracao',0)
-            item = itens.get(chave)
-            if item and time.monotonic()-item[0] < ttl:
-                return copy.deepcopy(item[1])
-        valor = carregar()
-        with cache['lock']:
-            if geracao == cache.get('eco_geracao',0):
-                itens = cache.setdefault(nome_cache,{})
-                if len(itens)>=128: itens.pop(next(iter(itens)))
-                itens[chave] = (time.monotonic(),copy.deepcopy(valor))
-        return valor
+            entrada[1] -= 1
+            if entrada[1] == 0:
+                travas.pop(id_trava, None)
 
 
 def _eco_select(sql,args=None,ttl=15):
@@ -3994,12 +4008,7 @@ def definir_estados(valores):
         st.session_state[chave] = valor
 
 def executar_manutencao_periodica():
-    agora = datetime.now(FUSO_BR)
-    chave = (get_turno_logico(agora), agora.strftime('%H:%M'))
-    if st.session_state.get('_manutencao_turno_chave_v2') == chave:
-        return
-    checar_e_auto_encerrar()
-    st.session_state['_manutencao_turno_chave_v2'] = chave
+    return _v2_atualizar_turnos()
 
 
 
@@ -4251,7 +4260,7 @@ def _reagendar_status_setup(status, novo_horario, agora=None):
 
 
 def ler_status_atual():
-    executar_manutencao_periodica()
+    # A manutenção roda no pulso dedicado, não na leitura de cada tela.
 
     try:
         df = _carregar_ultimos_apontamentos().copy()
@@ -17101,16 +17110,31 @@ def _v2_fechamento(ini, fim, implantacao):
 
 
 def _v2_atualizar_turnos():
-    _v2_instalar()
-    cache=_runtime_db_cache()
+    # Uma sessão por vez, sem bloquear outras telas esperando o fechamento.
+    cache = _runtime_db_cache()
+    ini, _ = _v2_limites(datetime.now(FUSO_BR))
+    chave = _v2_iso(ini)
     with cache['lock']:
-        trava=cache.setdefault('eco_turno_lock',threading.RLock())
-    with trava:
-        ini,_=_v2_limites(datetime.now(FUSO_BR))
-        if cache.get('eco_turno_ok')==_v2_iso(ini): return
-        _v2_atualizar_turnos_impl()
-        if _v2_limites(datetime.now(FUSO_BR))[0]==ini:
-            cache['eco_turno_ok']=_v2_iso(ini)
+        if cache.get('eco_turno_ok') == chave:
+            return True
+        trava = cache.setdefault('eco_turno_lock', threading.RLock())
+    if not trava.acquire(blocking=False):
+        return False
+    try:
+        with cache['lock']:
+            if cache.get('eco_turno_ok') == chave:
+                return True
+            if cache.get('eco_turno_tentativa_chave') == chave and time.monotonic() < cache.get('eco_turno_proxima', 0):
+                return False
+            cache['eco_turno_tentativa_chave'] = chave
+            cache['eco_turno_proxima'] = time.monotonic() + 25
+        completo = _v2_atualizar_turnos_impl()
+        if completo and _v2_limites(datetime.now(FUSO_BR))[0] == ini:
+            with cache['lock']:
+                cache['eco_turno_ok'] = chave
+        return bool(completo)
+    finally:
+        trava.release()
 
 
 def _v2_atualizar_turnos_impl():
@@ -17121,11 +17145,14 @@ def _v2_atualizar_turnos_impl():
     ult = _v2_select('SELECT inicio FROM otec_v2_turnos WHERE fechamento IS NULL ORDER BY inicio LIMIT 1')
     if not ult.empty:
         ini = _v2_dt(ult.iloc[0,0])
-        if ini == ini_atual: return
+        if ini == ini_atual: return True
     else:
         ultimo = _v2_select('SELECT fim FROM otec_v2_turnos ORDER BY inicio DESC LIMIT 1')
         ini = _v2_dt(ultimo.iloc[0,0]) if not ultimo.empty else _v2_limites(implantacao)[0]
+    processados = 0
     while ini <= ini_atual:
+        if processados >= 2:
+            return False
         fim = ini + timedelta(hours=8)
         existente = _v2_select('SELECT inicio FROM otec_v2_turnos WHERE inicio=?',[_v2_iso(ini)])
         if existente.empty:
@@ -17135,6 +17162,8 @@ def _v2_atualizar_turnos_impl():
             rel = _v2_fechamento(ini,fim,implantacao)
             turso_request(f'''UPDATE otec_v2_turnos SET fechamento=?,fechado_em={_V2_CLOCK} WHERE inicio=? AND fechamento IS NULL''', [json.dumps(rel,ensure_ascii=False,default=str),_v2_iso(ini)], False)
         ini = fim
+        processados += 1
+    return True
 
 
 def _v2_gaveta_maquina(maq, df):
@@ -17588,7 +17617,9 @@ def _rel_wpp_copiar(texto, chave, nome):
 def _v2_render_relatorios():
     if st.session_state.get('perfil')!='adm': _usi_aviso_escuro('Relatórios de gestão disponíveis para administração.', tipo="info"); return
     try:
-        _v2_atualizar_turnos()
+        turnos_em_dia = _v2_atualizar_turnos()
+        if not turnos_em_dia:
+            st.caption('Fechamentos pendentes em recuperação automática. Turnos já registrados continuam disponíveis.')
         lista=_eco_select('SELECT inicio,fim,fechado_em FROM otec_v2_turnos ORDER BY inicio DESC LIMIT 100',ttl=30)
         if lista.empty: _usi_aviso_escuro('Nenhum turno registrado.', tipo="info"); return
         labels={r['inicio']:f"{_v2_dt(r['inicio']).strftime('%d/%m/%Y %H:%M')} — {get_turno_logico(_v2_dt(r['inicio']))[1]}" for r in lista.to_dict('records')}
@@ -17697,10 +17728,6 @@ if (
     renderizar_topbar_usinagem(tela)
 
 if tela in ROTAS_AFIACAO_TOPBAR and st.session_state.get('operador') and st.session_state.get('perfil') != 'centerless':
-    if hasattr(st,'fragment'):
-        st.fragment(run_every="30s")(_v2_pulso_turno)()
-    else:
-        _v2_pulso_turno()
     _v2_tela_conferencia()
 
 if tela == 'portal': tela_portal()
@@ -17725,3 +17752,9 @@ elif tela == 'relatorio': tela_relatorio()
 elif tela == 'lirs': tela_lirs()
 elif tela == 'programador': tela_programador()
 elif tela == 'centerless': tela_centerless()
+# O painel é renderizado antes de recuperar os fechamentos pendentes.
+if tela in ROTAS_AFIACAO_TOPBAR and st.session_state.get('operador') and st.session_state.get('perfil') != 'centerless':
+    if hasattr(st, 'fragment'):
+        st.fragment(run_every="30s")(_v2_pulso_turno)()
+    else:
+        _v2_pulso_turno()
