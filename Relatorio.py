@@ -2547,6 +2547,8 @@ def validar_token_login(token):
         campos = ["nome", "turno", "setor", "perfil"]
         if not all(payload.get(c) for c in campos):
             return None
+        if str(payload.get("perfil", "")).lower() == "preset":
+            return None
         return payload
     except Exception:
         return None
@@ -4270,7 +4272,7 @@ def _inicio_setup_estado_real(maquina):
 
 
 def _inicio_setup_sem_baixa(apontamento, inicio_rid):
-    # Guia não baixa OP; histórico e estado atual são confirmados juntos.
+    # Início independente de armários: histórico e estado atual são confirmados juntos.
     cache = _runtime_db_cache()
     with cache['lock']:
         trava = cache.setdefault('eco_setup_schema_lock', threading.RLock())
@@ -4309,6 +4311,61 @@ def ordenar_maquinas(lista_maquinas):
     def natural_sort_key(s): return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', s)]
     return sorted(lista_maquinas, key=natural_sort_key)
 
+def _programacao_codigo(valor):
+    """Normaliza OP/Item sem converter para número ou aceitar tags de status."""
+    txt = str(valor or '').strip().upper()
+    if txt in ('', '-', 'NAN', 'NONE', 'NULL', 'SEM CADASTRO') or re.search(r'[\[\]\r\n]', txt):
+        return ''
+    if re.fullmatch(r'\d+\.0+', txt):
+        txt = txt.split('.')[0]
+    if txt.isdigit():
+        txt = txt.lstrip('0')
+    return txt
+
+
+def _programacao_op_item(status):
+    """Lê dados da própria programação, inclusive registros legados."""
+    def tag(nome):
+        m = re.search(r'\[' + re.escape(nome) + r':\s*([^\]]*)\]', str(status or ''), re.I)
+        return _programacao_codigo(m.group(1)) if m else ''
+    return tag('Ordem'), tag('Novo Item') or tag('Item Atual') or tag('Item')
+
+
+def _programacao_tags_op_item(status, op, item, marcador='Novo Item'):
+    """Substitui os dados sem duplicar OP ou Item no status."""
+    texto = re.sub(r'\s*\[(?:Ordem|Novo Item|Item Atual|Item):[^\]]*\]', '', str(status or ''), flags=re.I).strip()
+    if op:
+        texto += f' [Ordem: {op}]'
+    if item:
+        texto += f' [{marcador}: {item}]'
+    return texto.strip()
+
+
+def _programacao_alvo_futuro(hora, agora):
+    """A próxima ocorrência do horário, inclusive repasse noturno 3º → 1º."""
+    hhmm = _normalizar_horario_agendamento(hora)
+    if not hhmm:
+        raise ValueError('Horário inválido.')
+    alvo = datetime.combine(agora.date(), datetime.strptime(hhmm, '%H:%M').time(), tzinfo=FUSO_BR)
+    if alvo < agora.replace(second=0, microsecond=0):
+        alvo += timedelta(days=1)
+    return alvo
+
+
+def _programacao_guia_atual(maq_id, setor, status):
+    """Guia conserva o produto em execução, nunca a OP de outro setup agendado."""
+    up = str(status or '').strip().upper()
+    if (up.startswith('PRODUZINDO') and '[SETUP FUTURO:' not in up) or ('GUIA' in up and _classificar_preparacao_home(status)):
+        return _programacao_op_item(status)
+    # Pesquisa pontual pelo histórico da própria máquina, sem qualquer acesso aos armários.
+    tabela = _quote_identifier(ARQUIVO_DADOS)
+    r = turso_request(f'''SELECT Status FROM {tabela} WHERE Maquina=? AND UPPER(Status) LIKE 'PRODUZINDO%'
+        AND UPPER(Status) NOT LIKE '%[SETUP FUTURO:%' AND UPPER(Status) NOT LIKE '%[TROCA DE REBOLO ADIANTADA CONCLUÍDA]%'
+        ORDER BY rowid DESC LIMIT 1''', [f'{setor} {maq_id}'], True)
+    rows = r.get('rows', [])
+    return _programacao_op_item(_turso_decode(rows[0][0])) if rows else ('','')
+
+
 def painel_controle_maquina(maq_id, setor):
     st.markdown("<script>window.scrollTo({ top: 0, behavior: 'smooth' });</script>", unsafe_allow_html=True)
     with st.container():
@@ -4335,11 +4392,6 @@ def painel_controle_maquina(maq_id, setor):
         status_atual = status_dict.get(f"{setor} {maq_id}", "PRODUZINDO")
         info = obter_info_maquina(maq_id, setor)
         hora_atual = info.get('Hora', '--:--') if info else ''
-
-        # Próxima OP/Item do setup: sempre pela gaveta física da máquina.
-        op_armario, item_armario, rebolo_armario = buscar_dados_armario_maquina(
-            maq_id, setor
-        )
 
         timer_str = ""
         status_atual_up = status_atual.strip().upper()
@@ -4524,7 +4576,7 @@ def painel_controle_maquina(maq_id, setor):
         )
         
         if flow_key not in st.session_state:
-            if is_espera: st.session_state[flow_key] = "acoes_espera"
+            if is_espera and not _status_inicio.startswith("PREPARANDO"): st.session_state[flow_key] = "acoes_espera"
             else: st.session_state[flow_key] = "pergunta"
             
         st.markdown("<hr style='margin: 10px 0px; border-color: #27272A;'>", unsafe_allow_html=True)
@@ -4533,6 +4585,7 @@ def painel_controle_maquina(maq_id, setor):
             is_troca_adiantada = "TROCA DE REBOLO ADIANTADA" in status_atual.upper()
             
             with st.form(f"form_fast_track_{maq_id}"):
+                btn_sim = False
                 if is_troca_adiantada:
                     st.markdown(
                         "<div style='padding:10px 12px;border-radius:10px;"
@@ -4674,6 +4727,10 @@ def painel_controle_maquina(maq_id, setor):
 
                         if h_alvo_novo:
                             st_volta += f" [AGENDADO:{h_alvo_novo}]"
+                            _, alvo_original_dt = _resolver_agendamento_status(st_atual_raw, hora_atual_dt)
+                            if alvo_original_dt:
+                                alvo_reagendado_dt = alvo_original_dt + timedelta(minutes=minutos_decorridos)
+                                st_volta += f" [AGENDADO_DATA:{alvo_reagendado_dt.date().isoformat()}]"
 
                         if tags_futuras_limpa:
                             st_volta += f" {tags_futuras_limpa}"
@@ -4722,13 +4779,14 @@ def painel_controle_maquina(maq_id, setor):
                     hora_br_str = datetime.now(FUSO_BR).strftime("%H:%M")
                     info_atual = obter_info_maquina(maq_id, setor)
                     st_atual = str(info_atual['Status']) if info_atual else ""
+                    op_final, item_final = _programacao_op_item(st_atual)
                     tags_prod = extrair_tags_producao(st_atual)
-                    tags_prod = tags_prod.replace("[Novo Item:", "[Item:")
-                    tags_prod = tags_prod.replace("[Item Atual:", "[Item:")
+                    tags_prod = re.sub(r'\s*\[(?:Processo|Troca Diametro|Troca Rebolo|Rebolo Adiantado|Tempo Rebolo Adiantado|Fim Previsto):[^\]]*\]', '', tags_prod, flags=re.I)
+                    tags_prod = _programacao_tags_op_item(tags_prod, op_final, item_final, 'Item')
                     st_final = f"PRODUZINDO {tags_prod}".strip()
                     if obs_fast.strip(): st_final += f" [Obs: {obs_fast.strip()}]"
                     
-                    # A retirada ocorre no início, nunca novamente ao concluir.
+                    # A conclusão publica a OP e o item confirmados no início.
                     
                     salvar_csv({"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_final, "Hora": hora_br_str}, ARQUIVO_DADOS)
                     st.session_state['maq_ativa'] = None
@@ -4772,6 +4830,9 @@ def painel_controle_maquina(maq_id, setor):
                 info_atual = obter_info_maquina(maq_id, setor)
                 st_atual = str(info_atual['Status']) if info_atual else ""
                 
+                if _classificar_preparacao_home(st_atual) == 'aguardando':
+                    st.session_state[flow_key] = 'detalhe_prod'
+                    st.rerun()
                 tags_prod = extrair_tags_producao(st_atual)
                 
                 if "[Ordem:" not in tags_prod:
@@ -4811,19 +4872,19 @@ def painel_controle_maquina(maq_id, setor):
                 info_atual = obter_info_maquina(maq_id, setor)
                 st_atual = str(info_atual['Status']) if info_atual else ""
                 op_pre, item_pre = "", ""
-                if "[Ordem:" in st_atual: op_pre = st_atual.split("[Ordem:")[1].split("]")[0].strip()
-                if "[Novo Item:" in st_atual: item_pre = st_atual.split("[Novo Item:")[1].split("]")[0].strip()
-                elif "[Item:" in st_atual: item_pre = st_atual.split("[Item:")[1].split("]")[0].strip()
-                elif "[Item Atual:" in st_atual: item_pre = st_atual.split("[Item Atual:")[1].split("]")[0].strip()
+                if _classificar_preparacao_home(st_atual) == 'aguardando':
+                    try:
+                        op_pre, item_pre = _programacao_guia_atual(maq_id, setor, st_atual)
+                    except Exception:
+                        op_pre, item_pre = '', ''
+                    st.caption("Confirme a OP e o item que realmente estão em produção.")
+                else:
+                    op_pre, item_pre = _programacao_op_item(st_atual)
                 
-                if not op_pre and op_armario: op_pre = op_armario
-                if not item_pre and item_armario: item_pre = item_armario
                 
                 ordem = st.text_input("Ordem de Produção (OP):", value=op_pre, placeholder="Ex: 987654")
                 item = st.text_input("Item:", value=item_pre, placeholder="Ex: 313324")
                 
-                if op_armario and (op_pre == op_armario or item_pre == item_armario):
-                    st.success("📦 Dados puxados automaticamente da gaveta do armário!")
                     
                 pcs_hora = st.text_input("Produção (Pçs/Hora) - Opcional:", placeholder="Ex: 150")
                 obs = st.text_input("Observação / Justificativa (Opcional):", placeholder="Ex: Ajuste fino demorado...")
@@ -4840,10 +4901,7 @@ def painel_controle_maquina(maq_id, setor):
                         if obs.strip(): st_final += f" [Obs: {obs.strip()}]"
                         
                         apontamento = {"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_final, "Hora": hora_br_str}
-                        baixou = False
-                        if "GUIA" not in st_atual.upper():
-                            baixou = dar_baixa_armario(ordem_limpa,st.session_state.get('operador','SISTEMA'),maq_id=maq_id,setor=setor,apontamento=apontamento)
-                        if not baixou: salvar_csv(apontamento,ARQUIVO_DADOS)
+                        salvar_csv(apontamento, ARQUIVO_DADOS)
                         st.session_state['maq_ativa'] = None
                         del st.session_state[flow_key]
                         st.success("✅ Apontamento registrado! Máquina em Produção.")
@@ -5013,6 +5071,7 @@ def painel_controle_maquina(maq_id, setor):
                     placeholder="Ex: 12:30"
                 )
                 is_agendado = st.toggle("Marcar como Agendamento Futuro", value=True)
+                st.caption("Agendamento futuro usa a próxima ocorrência do horário informado, inclusive no dia seguinte. Desmarque para uma preparação já aguardando.")
 
                 prep_sugerido = st.text_input(
                     "🧑‍🔧 Sugerir Preparador (Opcional):",
@@ -5038,22 +5097,11 @@ def painel_controle_maquina(maq_id, setor):
 
                 is_guia = (setor != "AFC" and tipo_setup == "GUIA")
 
-                op_pre, item_pre = "", ""
-                if "[Ordem:" in st_atual:
-                    op_pre = st_atual.split("[Ordem:")[1].split("]")[0].strip()
-                if "[Item Atual:" in st_atual:
-                    item_pre = st_atual.split("[Item Atual:")[1].split("]")[0].strip()
-                elif "[Novo Item:" in st_atual:
-                    item_pre = st_atual.split("[Novo Item:")[1].split("]")[0].strip()
-                elif "[Item:" in st_atual:
-                    item_pre = st_atual.split("[Item:")[1].split("]")[0].strip()
-
-                is_rtf_haste_config = (setor == "RTF" and tipo_setup == "HASTE")
-                if is_rtf_haste_config:
-                    # HASTE usa o setup que está guardado no armário,
-                    # e não a OP que está rodando atualmente na máquina.
-                    op_pre = op_armario
-                    item_pre = item_armario
+                # Dados da próxima operação são informados pelo preparador.
+                # Uma programação existente pode ser editada, mas não copiamos a OP em produção.
+                op_pre, item_pre = ('', '')
+                if _classificar_preparacao_home(st_atual) == 'aguardando' and 'GUIA' not in st_atual.upper():
+                    op_pre, item_pre = _programacao_op_item(st_atual)
 
                 if not is_guia:
                     if "[PROG: OK" in st_atual.upper():
@@ -5071,53 +5119,14 @@ def painel_controle_maquina(maq_id, setor):
                             ]
                         )
 
-                    st.markdown("📦 **Dados do Item**")
-
-                    if is_rtf_haste_config:
-                        if op_armario and item_armario:
-                            st.success(
-                                f"📦 HASTE puxada do armário: OP {op_armario} · Item {item_armario}"
-                            )
-                            ordem_atual = st.text_input(
-                                "Nova Ordem (OP) da HASTE:",
-                                value=op_armario,
-                                disabled=True
-                            )
-                            item_atual = st.text_input(
-                                "Novo Item da HASTE:",
-                                value=item_armario,
-                                disabled=True
-                            )
-                        else:
-                            _usi_aviso_escuro(
-                                "Gaveta sem OP ou item completo. Você pode salvar a programação normalmente. "
-                                "O Pré-Set receberá a pendência de abastecimento.", tipo="warning"
-                            )
-                            ordem_atual = op_armario or ""
-                            item_atual = item_armario or ""
-                    else:
-                        # AFC / SEQUÊNCIA permanecem no fluxo existente.
-                        ordem_atual = st.text_input(
-                            "Ordem Atual (OP):",
-                            value=op_pre,
-                            placeholder="Ex: 987654"
-                        )
-                        item_atual = st.text_input(
-                            "Item Atual (Na Máquina):",
-                            value=item_pre,
-                            placeholder="Ex: 313324"
-                        )
+                    st.markdown("📋 **Dados da próxima operação**")
+                    ordem_atual = st.text_input("Próxima Ordem (OP):", value=op_pre, placeholder="Ex: 5010883183", key=f"prog_op_manual_{maq_id}")
+                    item_atual = st.text_input("Próximo Item:", value=item_pre, placeholder="Ex: 337424", key=f"prog_item_manual_{maq_id}")
+                    st.caption("Informe a ordem e o item que entrarão na próxima operação. Não depende de armário.")
                 else:
                     prog_status_prep = "SIM (Programa OK)"
-                    ordem_atual = op_pre
-                    item_atual = item_pre
-                    st.info("ℹ️ Setup de GUIA: O Programa, a OP e o Item da haste atual serão mantidos automaticamente.")
-
-                if not is_guia:
-                    _usi_aviso_escuro(
-                        "A conferência física da gaveta será solicitada após salvar, "
-                        "ao preparador responsável. A gaveta vazia não impede o cadastro.", tipo="info"
-                    )
+                    ordem_atual, item_atual = '', ''
+                    st.info("ℹ️ GUIA: a OP e o item atuais serão mantidos automaticamente.")
 
                 st.markdown(
                     "<hr style='margin: 10px 0px; border-color: #27272A;'>",
@@ -5125,8 +5134,11 @@ def painel_controle_maquina(maq_id, setor):
                 )
 
                 if st.form_submit_button("💾 Salvar Registro", type="primary"):
-                    if not hora_relatorio.strip():
-                        st.error("⚠️ O campo de horário é obrigatório!")
+                    hora_validada = _normalizar_horario_agendamento(hora_relatorio)
+                    if not hora_validada:
+                        st.error("⚠️ Informe um horário válido (HH:MM).")
+                    elif not is_guia and (not _programacao_codigo(ordem_atual) or not _programacao_codigo(item_atual)):
+                        st.error("⚠️ Informe a próxima Ordem (OP) e o próximo Item para salvar a programação.")
                     elif prep_sugerido.strip() and not is_guia and prog_status_prep == "-- Vá até a máquina e verifique --":
                         st.error("⚠️ Como você sugeriu um preparador, é OBRIGATÓRIO verificar na máquina se o Programa está OK!")
                     else:
@@ -5156,18 +5168,23 @@ def painel_controle_maquina(maq_id, setor):
                             val_prog = "OK" if "SIM" in prog_status_prep else "NOK"
                             detalhe_setup += f" [Prog: {val_prog}]"
 
-                        if is_agendado and hora_relatorio.strip():
-                            st_final = f"{detalhe_setup} [AGENDADO:{hora_relatorio.strip()}]"
+                        if is_agendado:
+                            st_final = f"{detalhe_setup} [AGENDADO:{hora_validada}]"
+                            alvo = _programacao_alvo_futuro(hora_validada, datetime.now(FUSO_BR))
+                            st_final += f" [AGENDADO_DATA:{alvo.date().isoformat()}]"
                         else:
                             st_final = f"AGUARDANDO PREPARADOR - {detalhe_setup}"
 
-                        ordem_limpa = ordem_atual.strip().upper().replace(".0", "").lstrip("0")
-                        item_limpa = item_atual.strip().upper().replace(".0", "").lstrip("0")
-
-                        if ordem_limpa:
-                            st_final += f" [Ordem: {ordem_limpa}]"
-                        if item_limpa:
-                            st_final += f" [Item Atual: {item_limpa}]"
+                        if is_guia:
+                            try:
+                                ordem_limpa, item_limpa = _programacao_guia_atual(maq_id, setor, st_atual)
+                            except Exception as exc:
+                                st.error(f"Não foi possível confirmar os dados atuais da máquina: {exc}")
+                                return
+                        else:
+                            ordem_limpa = _programacao_codigo(ordem_atual)
+                            item_limpa = _programacao_codigo(item_atual)
+                        st_final = _programacao_tags_op_item(st_final, ordem_limpa, item_limpa, 'Item Atual' if is_guia else 'Novo Item')
 
                         salvar_csv(
                             {
@@ -5175,7 +5192,7 @@ def painel_controle_maquina(maq_id, setor):
                                 "Maquina": f"{setor} {maq_id}",
                                 "Operador": st.session_state['operador'],
                                 "Status": st_final,
-                                "Hora": hora_relatorio.strip()
+                                "Hora": hora_validada
                             },
                             ARQUIVO_DADOS
                         )
@@ -5243,88 +5260,18 @@ def painel_controle_maquina(maq_id, setor):
                     st.markdown("💻 **Validação do Programa CNC**")
                     prog_status_espera = st.selectbox("O programa da peça está OK na máquina?", ["-- Vá até a máquina e verifique --", "SIM (Programa OK)", "NÃO (Falta/Erro de Programa)"])
                 
-                st.markdown("📦 **Dados da Preparação**")
+                st.markdown("📋 **Dados da Preparação**")
                 nova_ordem_input = ""
                 item_entrada_auto = ""
-
-                if is_haste:
-                    # HASTE: obrigatoriamente vem da gaveta da máquina.
-                    nova_ordem_input = op_armario
-                    item_entrada_auto = item_armario
-
-                    if nova_ordem_input and item_entrada_auto:
-                        st.text_input(
-                            "Nova Ordem (OP) Entrando:",
-                            value=nova_ordem_input,
-                            disabled=True,
-                            key=f"op_auto_haste_{maq_id}"
-                        )
-                        st.text_input(
-                            "Novo Item:",
-                            value=item_entrada_auto,
-                            disabled=True,
-                            key=f"item_auto_haste_{maq_id}"
-                        )
-                        st.success(
-                            f"📦 HASTE puxada automaticamente do armário: "
-                            f"OP {nova_ordem_input} · Item {item_entrada_auto}"
-                        )
-                    else:
-                        st.error(
-                            "⚠️ HASTE sem OP/Item no armário desta máquina. "
-                            "Não é necessário digitar manualmente: corrija a gaveta."
-                        )
-
-                elif is_seq:
-                    # SEQUÊNCIA: a OP já salva no agendamento tem prioridade.
-                    # Fallback para armário apenas para registros antigos.
-                    nova_ordem_input = ordem_status or op_armario
-
-                    if nova_ordem_input:
-                        st.text_input(
-                            "Nova Ordem (OP) Entrando:",
-                            value=nova_ordem_input,
-                            disabled=True,
-                            key=f"op_auto_seq_{maq_id}"
-                        )
-                        origem = "agendamento" if ordem_status else "armário"
-                        st.success(
-                            f"🔁 Sequência: OP {nova_ordem_input} puxada automaticamente "
-                            f"do {origem}. O Item atual será mantido."
-                        )
-                    else:
-                        st.error(
-                            "⚠️ A Sequência não possui OP salva no agendamento "
-                            "nem disponível no armário."
-                        )
-
-                elif is_comum:
-                    # Outras preparações mantêm o comportamento existente.
-                    nova_ordem_input = st.text_input(
-                        "Nova Ordem (OP) Entrando:",
-                        value=(ordem_status or op_armario),
-                        placeholder="Ex: 987654"
-                    )
-
-                    if ordem_status:
-                        st.success(
-                            f"📋 OP {ordem_status} recuperada do agendamento."
-                        )
-                    elif op_armario:
-                        st.success(
-                            f"📦 OP {op_armario} puxada automaticamente do armário! "
-                            f"(Item: {item_armario})"
-                        )
-                    else:
-                        st.info(
-                            "ℹ️ O Item será buscado automaticamente pela OP informada."
-                        )
-
-                elif is_guia:
-                    st.info(
-                        "ℹ️ Preparação de Guia: A Ordem e o Item atuais serão mantidos. "
-                        "Nenhuma nova OP é necessária."
-                    )
+                if not is_guia:
+                    ordem_status, item_status = _programacao_op_item(status_atual)
+                    nova_ordem_input = st.text_input("Nova Ordem (OP) Entrando:", value=ordem_status, placeholder="Informe a OP", key=f"inicio_op_manual_{maq_id}")
+                    item_entrada_auto = st.text_input("Novo Item:", value=item_status, placeholder="Informe o item", key=f"inicio_item_manual_{maq_id}")
+                    if not ordem_status or not item_status:
+                        st.warning("Programação antiga ou incompleta. Preencha OP e item antes de iniciar.")
+                    st.caption("Os dados são recuperados da programação. Você pode corrigi-los ao iniciar o setup.")
+                else:
+                    st.info("ℹ️ Preparação de Guia: a Ordem e o Item atuais serão mantidos. Nenhuma nova OP é necessária.")
 
                 st.markdown("⏰ **Adiar Agendamento (Opcional)**")
                 col_adiar1, col_adiar2 = st.columns([3, 2])
@@ -5406,6 +5353,8 @@ def painel_controle_maquina(maq_id, setor):
                         
                     st_andamento = f"PREPARANDO - TROCA DE REBOLO ADIANTADA [Prep: {nome_final.strip().upper()}]"
                     if h_alvo: st_andamento += f" [AGENDADO:{h_alvo}]"
+                    data_agenda = _extrair_data_agendamento(st_atual_raw)
+                    if data_agenda: st_andamento += f" [AGENDADO_DATA:{data_agenda.isoformat()}]"
                     st_andamento += f" {tags_prod}"
                     
                     salvar_csv({"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": st_andamento.strip(), "Hora": hora_br_str}, ARQUIVO_DADOS)
@@ -5503,49 +5452,23 @@ def painel_controle_maquina(maq_id, setor):
                             st.rerun()
                             
                 if btn_iniciar:
-                    if is_haste and (not nova_ordem_input.strip() or not item_entrada_auto.strip()):
-                        st.error(
-                            "⚠️ HASTE sem OP/Item no armário. "
-                            "Alimente/corrija a gaveta antes de iniciar."
-                        )
-                    elif is_seq and not nova_ordem_input.strip():
-                        st.error(
-                            "⚠️ Sequência sem OP automática disponível. "
-                            "Revise o agendamento ou o armário."
-                        )
-                    elif is_comum and not nova_ordem_input.strip():
-                        st.error(
-                            "⚠️ Para INICIAR a preparação, informe a Nova Ordem (OP)!"
-                        )
+                    if not is_guia and (not _programacao_codigo(nova_ordem_input) or not _programacao_codigo(item_entrada_auto)):
+                        st.error("⚠️ Informe a OP e o item para iniciar a preparação.")
                     else:
                         nome_final = nome_input if nome_input.strip() else st.session_state['operador']
                         hora_br_str = datetime.now(FUSO_BR).strftime("%H:%M")
                         info_atual = obter_info_maquina(maq_id, setor)
                         tags_prod = extrair_tags_producao(str(info_atual['Status'])) if info_atual else ""
                         
-                        if is_comum:
-                            tags_prod = re.sub(r' \[Ordem:.*?\]', '', tags_prod) 
-                            tags_prod = re.sub(r' \[Novo Item:.*?\]', '', tags_prod) 
-                            tags_prod = re.sub(r' \[Item:.*?\]', '', tags_prod) 
-                            tags_prod = re.sub(r' \[Item Atual:.*?\]', '', tags_prod) 
-                        elif is_seq:
-                            tags_prod = re.sub(r' \[Ordem:.*?\]', '', tags_prod)
-                        
-                        st_andamento = f"PREPARANDO [Prep: {nome_final.strip().upper()}] {tags_prod}".strip()
-                        nova_ordem_limpa = nova_ordem_input.strip().upper().replace(".0", "").lstrip("0")
-
+                        # O setup usa exatamente a OP e o item confirmados pelo preparador.
                         if not is_guia:
-                            if is_haste:
-                                st_andamento += f" [Ordem: {nova_ordem_limpa}] [Novo Item: {item_entrada_auto}]"
-                            elif is_comum:
-                                item_buscado = buscar_item_por_ordem(nova_ordem_limpa)
-                                st_andamento += f" [Ordem: {nova_ordem_limpa}] [Novo Item: {item_buscado}]"
-                            elif is_seq:
-                                st_andamento += f" [Ordem: {nova_ordem_limpa}]"
-                        elif nova_ordem_limpa:
-                            st_andamento += f" [Ordem: {nova_ordem_limpa}]"
+                            nova_ordem_limpa = _programacao_codigo(nova_ordem_input)
+                            item_entrada = _programacao_codigo(item_entrada_auto)
+                            tags_prod = _programacao_tags_op_item(tags_prod, nova_ordem_limpa, item_entrada)
+                            if is_seq and '[Processo:' not in tags_prod:
+                                tags_prod += ' [Processo: SEQUÊNCIA]'
+                        st_andamento = f"PREPARANDO [Prep: {nome_final.strip().upper()}] {tags_prod}".strip()
                         apontamento={"Setor":setor,"Maquina":f"{setor} {maq_id}","Operador":st.session_state['operador'],"Status":st_andamento,"Hora":hora_br_str}
-                        baixou=False
                         try:
                             inicio_rid, estado_real = _inicio_setup_estado_real(apontamento['Maquina'])
                             if _classificar_preparacao_home(estado_real) == 'ativa':
@@ -5553,20 +5476,12 @@ def painel_controle_maquina(maq_id, setor):
                                 _usi_aviso_escuro('Esta máquina já está em preparação. Nenhum novo apontamento foi criado. Reabra a máquina para conferir.', tipo='warning')
                                 return
                             # Não sobrescreva uma programação alterada depois que a tela foi aberta.
-                            if info_atual and str(info_atual.get('Status','')) != _normalizar_status_operacional_atual(estado_real):
+                            if _classificar_preparacao_home(estado_real) != 'aguardando' or _normalizar_status_operacional_atual(status_atual) != _normalizar_status_operacional_atual(estado_real):
                                 _invalidar_cache_turso(ARQUIVO_DADOS)
                                 _usi_aviso_escuro('A programação foi atualizada. Reabra a máquina antes de iniciar.', tipo='warning')
                                 return
-                            if not is_guia and nova_ordem_limpa:
-                                baixou=dar_baixa_armario(nova_ordem_limpa,nome_final,maq_id=maq_id,setor=setor,apontamento=apontamento,inicio_rid=inicio_rid)
-                            if is_haste and not baixou:
-                                _invalidar_cache_turso(ARQUIVO_ARMARIOS)
-                                st.error('A OP da gaveta mudou ou não está disponível. Confira a gaveta e reabra a máquina antes de iniciar Haste.')
-                                return
-                            if not baixou:
-                                _inicio_setup_sem_baixa(apontamento,inicio_rid)
+                            _inicio_setup_sem_baixa(apontamento,inicio_rid)
                         except Exception as exc:
-                            _invalidar_cache_turso(ARQUIVO_ARMARIOS)
                             _invalidar_cache_turso(ARQUIVO_DADOS)
                             st.error(f'Não foi possível confirmar o início da preparação: {exc}. Confira o estado da máquina antes de tentar novamente.')
                             return
@@ -5637,8 +5552,6 @@ def _links_topo_por_perfil():
         ('checkup', '◷', 'Programação'),
         ('hub_relatorios', '▤', 'Relatórios'),
     ]
-    if perfil in ['adm', 'preset', 'preparador']:
-        links.append(('armarios', '▣', 'Armários'))
     if perfil in ['adm', 'programador', 'preparador']:
         links.append(('equipe', '◎', 'Equipe'))
     if perfil == 'adm':
@@ -7727,7 +7640,7 @@ def tela_portal():
                     AFIAÇÃO DIGITAL
                 </div>
                 <div style="font-size:12px;color:#A1A1AA;margin-top:8px;line-height:1.6;">
-                    Afiação, Retífica, Pré-Set, Centerless, programação e relatórios.
+                    Afiação, Retífica, Centerless, programação e relatórios.
                 </div>
                 <div style="margin-top:22px;color:#A78BFA;font-size:11px;font-weight:900;">
                     AMBIENTE ATUAL
@@ -12553,7 +12466,6 @@ def tela_login():
                 "1234": ("1° TURNO", "RTF", "preparador"), "2234": ("2° TURNO", "RTF", "preparador"), "3234": ("3° TURNO", "RTF", "preparador"),
                 "1001": ("1° TURNO", "AFC", "operador"), "2001": ("2° TURNO", "AFC", "operador"), "3001": ("3° TURNO", "AFC", "operador"),
                 "1002": ("1° TURNO", "RTF", "operador"), "2002": ("2° TURNO", "RTF", "operador"), "3002": ("3° TURNO", "RTF", "operador"),
-                "4040": ("1° TURNO", "PRESET", "preset"), "5050": ("2° TURNO", "PRESET", "preset"), "6060": ("3° TURNO", "PRESET", "preset")
             }
             if cod in codigos_validos and nome:
                 turno_val, setor_val, perfil_val = codigos_validos[cod]
@@ -12714,7 +12626,6 @@ def _detalhe_kpi_home_simples(
 
 def _tela_menu_dashboard_9999():
     _v2_painel_extras()
-    exibir_alertas_preset()
     exibir_alertas_preparador()
 
     status_dict = ler_status_atual()
@@ -13013,103 +12924,6 @@ def _tela_menu_dashboard_9999():
                 ),
             )
 
-    # Recuperação rápida dos armários para o próprio Pré-Set.
-    # O backup representa o estado COMPLETO imediatamente anterior à última
-    # inclusão, retirada ou edição que gravou banco_armarios.csv.
-    info_bkp_arm = _info_ultimo_backup_armarios()
-
-    with st.container(key="preset_restore_armarios"):
-        c_restore_info, c_backup_btn, c_restore_btn = st.columns([3.0, 1.15, 1.35])
-
-        if info_bkp_arm.get("disponivel"):
-            detalhes_bkp = []
-            if info_bkp_arm.get("data"):
-                detalhes_bkp.append(info_bkp_arm["data"])
-            if info_bkp_arm.get("operador"):
-                detalhes_bkp.append(info_bkp_arm["operador"])
-
-            detalhe_txt = " · ".join(detalhes_bkp) if detalhes_bkp else "último estado salvo"
-            c_restore_info.markdown(
-                f"""
-                <div style="
-                    min-height:58px;
-                    display:flex;
-                    flex-direction:column;
-                    justify-content:center;
-                    padding:8px 12px;
-                    border:1px solid rgba(245,158,11,.20);
-                    background:rgba(245,158,11,.055);
-                    border-radius:13px;
-                ">
-                    <div style="font-size:11px;font-weight:900;color:#F59E0B;letter-spacing:.35px;">
-                        🛡️ BACKUP DOS ARMÁRIOS ATIVO
-                    </div>
-                    <div style="font-size:11px;color:#A1A1AA;margin-top:3px;">
-                        Último estado: {html.escape(detalhe_txt)} ·
-                        {int(info_bkp_arm.get("ocupadas", 0))} gaveta(s) ocupada(s)
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        else:
-            c_restore_info.markdown(
-                """
-                <div style="
-                    min-height:58px;
-                    display:flex;
-                    flex-direction:column;
-                    justify-content:center;
-                    padding:8px 12px;
-                    border:1px solid rgba(45,212,191,.14);
-                    background:rgba(45,212,191,.035);
-                    border-radius:13px;
-                ">
-                    <div style="font-size:11px;font-weight:900;color:#2DD4BF;">
-                        🛡️ PROTEÇÃO DOS ARMÁRIOS ATIVA
-                    </div>
-                    <div style="font-size:11px;color:#A1A1AA;margin-top:3px;">
-                        Backup automático antes de cada alteração + backup manual disponível.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-        if c_backup_btn.button(
-            "💾 Fazer backup agora",
-            key="preset_backup_manual_armarios",
-            use_container_width=True,
-            help="Salva agora uma cópia completa do estado atual dos armários."
-        ):
-            try:
-                qtd_ocupadas = _criar_backup_manual_armarios()
-                st.success(f"✅ Backup criado com sucesso. {qtd_ocupadas} gaveta(s) ocupada(s) salvas.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Não foi possível criar o backup: {exc}")
-
-        if info_bkp_arm.get("disponivel"):
-            if c_restore_btn.button(
-                "♻️ Restaurar último estado",
-                key="preset_restaurar_ultimo_armario",
-                use_container_width=True,
-                help="Volta os armários para o último estado completo salvo."
-            ):
-                try:
-                    _restaurar_ultimo_backup_armarios()
-                    st.success("✅ Armários restaurados para o último estado salvo.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Não foi possível restaurar os armários: {exc}")
-        else:
-            c_restore_btn.button(
-                "♻️ Sem backup ainda",
-                key="preset_restaurar_ultimo_armario_vazio",
-                use_container_width=True,
-                disabled=True,
-            )
-
     preparacoes = {'ativa': [], 'aguardando': []}
     for setor, maquinas in [('AFC', TODAS_AFC), ('RTF', TODAS_RTF)]:
         for maq in maquinas:
@@ -13317,15 +13131,12 @@ def _tela_menu_dashboard_9999():
 
 def _tela_menu_classico():
     """Menu original para todos os acessos que não são o 9999/Gerência."""
-    exibir_alertas_preset()
     exibir_alertas_preparador()
     perfil = st.session_state['perfil']
     if perfil == 'adm':
         setor_txt = "Gerência"
     elif st.session_state['setor_usuario'] == 'TECNICO':
         setor_txt = "Técnico (Geral)"
-    elif perfil == 'preset':
-        setor_txt = "Pré-Set"
     elif perfil == 'programador':
         setor_txt = "Programação CNC"
     else:
@@ -13344,17 +13155,11 @@ def _tela_menu_classico():
         botao_navegar("💻 PAINEL DO PROGRAMADOR", 'programador', use_container_width=True)
         botao_navegar("⚙️ ACESSAR MÓDULO AFIAÇÃO", 'afc', use_container_width=True)
         botao_navegar("⚙ ACESSAR MÓDULO RETÍFICA", 'rtf', use_container_width=True)
-        botao_navegar("🗄️ GERENCIAR ARMÁRIOS", 'armarios', use_container_width=True)
         botao_navegar("🔍 PROGRAMAÇÃO E INCIDÊNCIAS", 'checkup', use_container_width=True)
         botao_navegar("👥 CONTROLE DE EQUIPE", 'equipe', use_container_width=True)
         botao_navegar("📋 RELATÓRIOS E LIRS", 'hub_relatorios', use_container_width=True)
         botao_navegar("📊 HISTÓRICOS E EXPORTAÇÕES", 'historico', use_container_width=True)
         botao_navegar("✏️ GERENCIAR BANCO DE DADOS", 'editar', use_container_width=True)
-    elif perfil == 'preset':
-        botao_navegar("📊 VISÃO GERAL DE FÁBRICA", 'visao_geral', use_container_width=True, type="primary")
-        botao_navegar("💻 PAINEL DO PROGRAMADOR", 'programador', use_container_width=True)
-        botao_navegar("🗄 GERENCIAR ARMÁRIOS", 'armarios', use_container_width=True)
-        botao_navegar("🔍 PROGRAMAÇÃO DO SETOR", 'checkup', use_container_width=True)
     elif perfil == 'programador':
         botao_navegar("📊 VISÃO GERAL DE FÁBRICA", 'visao_geral', use_container_width=True, type="primary")
         botao_navegar("💻 PAINEL DO PROGRAMADOR", 'programador', use_container_width=True, type="primary")
@@ -13366,7 +13171,6 @@ def _tela_menu_classico():
             botao_navegar("⚙️ ACESSAR MÓDULO AFIAÇÃO", 'afc', use_container_width=True)
         if st.session_state['setor_usuario'] in ['RTF', 'TECNICO']:
             botao_navegar("⚙ ACESSAR MÓDULO RETÍFICA", 'rtf', use_container_width=True)
-        botao_navegar("🗄️ VISÃO DOS ARMÁRIOS", 'armarios', use_container_width=True)
         botao_navegar("🔍 PROGRAMAÇÃO E INCIDÊNCIAS", 'checkup', use_container_width=True)
         botao_navegar("⚡ MINHAS INCIDÊNCIAS", 'minhas_incidencias', use_container_width=True)
         botao_navegar("👥 CONTROLE DE EQUIPE", 'equipe', use_container_width=True)
@@ -13614,7 +13418,7 @@ def _tela_menu_dashboard_preset():
         mudar_tela('login', forcar_rerun=True)
 
 def tela_menu():
-    """Home por perfil: Gerência, Pré-Set, Centerless e demais."""
+    """Home por perfil: Gerência, Centerless e demais."""
     if st.session_state.get('perfil') == 'centerless':
         st.session_state['tela_atual'] = 'centerless'
         return tela_centerless()
@@ -13625,8 +13429,6 @@ def tela_menu():
     )
     if eh_9999:
         return _tela_menu_dashboard_9999()
-    if st.session_state.get('perfil') == 'preset':
-        return _tela_menu_dashboard_preset()
     return _tela_menu_classico()
 
 def _extrair_op_item_gerencia(status):
@@ -16663,6 +16465,7 @@ def tela_lirs():
         st.code(texto_relatorio, language="text")
 
 def tela_programador():
+    html_escape_programacao = html.escape
     botao_navegar("⬅ Voltar ao Menu", 'menu')
     st.markdown("#### 💻 Painel de Programação CNC")
     st.markdown("<p style='font-size: 13px; color: #A1A1AA;'>Visualize as preparações e confirme o envio dos programas para as máquinas.</p>", unsafe_allow_html=True)
@@ -16671,7 +16474,6 @@ def tela_programador():
     status_dict = ler_status_atual()
     lista_incidencias = []
     
-    df_arm = pd.read_csv(ARQUIVO_ARMARIOS, dtype=str) if os.path.exists(ARQUIVO_ARMARIOS) else pd.DataFrame()
     
     for m in TODAS_AFC + TODAS_RTF:
         prefixo = "AFC" if m in TODAS_AFC else "RTF"
@@ -16739,32 +16541,13 @@ def tela_programador():
                     if "[Ordem:" in st_m:
                         try: op_maq = st_m.split("[Ordem:")[1].split("]")[0].strip()
                         except: pass
-                    if "[Novo Item:" in st_m:
-                        try: item_maq = st_m.split("[Novo Item:")[1].split("]")[0].strip()
-                        except: pass
-                    elif "[Item Atual:" in st_m:
-                        try: item_maq = st_m.split("[Item Atual:")[1].split("]")[0].strip()
-                        except: pass
+                    op_maq, item_maq = _programacao_op_item(st_m)
 
-                    op_arm, item_arm = "", ""
-                    if not df_arm.empty:
-                        gaveta_num = maq_m.split("-")[0]
-                        filtro_arm = "Afiadoras" if setor_m == "AFC" else "Retíficas"
-                        gaveta_row = df_arm[(df_arm['Posicao'] == str(gaveta_num)) & (df_arm['Armario'].str.contains(filtro_arm))]
-                        if not gaveta_row.empty and str(gaveta_row.iloc[0]['Status']).strip() != 'VAZIO':
-                            op_arm = str(gaveta_row.iloc[0].get('Ordem', '')).replace('.0', '').replace('nan', '').strip()
-                            item_arm = str(gaveta_row.iloc[0].get('Item', '')).replace('.0', '').replace('nan', '').strip()
-
-                    # --- CORREÇÃO DE PRIORIDADE: ARMÁRIO TEM PRIORIDADE MÁXIMA ---
-                    if is_guia:
-                        item_guia = item_arm if item_arm else (item_maq if item_maq else obter_item_rodando_atual(f"{setor_m} {maq_m}"))
-                        final_item = item_guia if item_guia else "-"
-                        label_item_txt = "Item Rodando (Atual)"
-                        final_op = op_arm if op_arm else (op_maq if op_maq else "Manter Atual")
-                    else:
-                        final_op = op_arm if op_arm else (op_maq if op_maq else "Nenhuma")
-                        final_item = item_arm if item_arm else (item_maq if item_maq else "-")
-                        label_item_txt = "Item"
+                    final_op = op_maq or ("Manter Atual" if is_guia else "Não informada")
+                    final_item = item_maq or "-"
+                    label_item_txt = "Item Atual" if is_guia else "Item Programado"
+                    final_op = html_escape_programacao(final_op)
+                    final_item = html_escape_programacao(final_item)
 
                     h_alvo = ""
                     if "AGENDADA PARA" in st_m.upper():
@@ -16869,9 +16652,6 @@ def _v2_instalar(forcar=False):
         ('''CREATE INDEX IF NOT EXISTS otec_v2_eventos_data ON otec_v2_eventos(instante,id)''', []),
         ('''CREATE INDEX IF NOT EXISTS otec_v2_eventos_maq ON otec_v2_eventos(Maquina,instante,id)''', []),
         ('''CREATE TABLE IF NOT EXISTS otec_v2_turnos (inicio TEXT PRIMARY KEY, fim TEXT NOT NULL, abertura TEXT NOT NULL, fechamento TEXT, criado TEXT NOT NULL, fechado_em TEXT)''', []),
-        ('''CREATE TABLE IF NOT EXISTS otec_v2_gavetas (id INTEGER PRIMARY KEY AUTOINCREMENT, instante TEXT NOT NULL, armario TEXT, posicao TEXT, operador TEXT, origem TEXT, op_antes TEXT, item_antes TEXT, rebolo_antes TEXT, status_antes TEXT, op_depois TEXT, item_depois TEXT, rebolo_depois TEXT, status_depois TEXT, obs_antes TEXT, obs_depois TEXT)''', []),
-        ('''CREATE INDEX IF NOT EXISTS otec_v2_gavetas_data ON otec_v2_gavetas(instante,id)''', []),
-        ('''CREATE TABLE IF NOT EXISTS otec_v2_conferencias (chave TEXT PRIMARY KEY, maquina TEXT NOT NULL, preparador TEXT NOT NULL, armario TEXT, posicao TEXT, ordem TEXT, resposta TEXT NOT NULL, instante TEXT NOT NULL, resolvido TEXT)''', []),
         (f'''INSERT OR IGNORE INTO otec_v2_meta VALUES ('implantacao',{_V2_CLOCK})''', []),
     ]
     if tabela_existe(ARQUIVO_DADOS):
@@ -17618,6 +17398,20 @@ st.markdown("""
 
 # --- ROTEAMENTO DE TELAS ---
 # Navegação nativa: sem query string e sem reload completo do navegador.
+# Invalida acessos antigos ao Pré-Set, inclusive sessões anteriores à atualização.
+if str(st.session_state.get('perfil','')).lower() == 'preset':
+    st.session_state['logout_realizado'] = True
+    for _campo in ('operador','turno','setor_usuario','perfil'):
+        st.session_state[_campo] = ''
+    st.session_state['maq_ativa'] = None
+    st.session_state['tela_atual'] = 'login'
+    try:
+        if COOKIE_LOGIN in (cookie_manager.cookies or {}):
+            cookie_manager.delete(COOKIE_LOGIN, key='remover_login_preset_desativado')
+    except Exception:
+        pass
+if st.session_state.get('tela_atual') == 'armarios':
+    st.session_state['tela_atual'] = 'checkup' if st.session_state.get('operador') else 'login'
 tela = st.session_state['tela_atual']
 
 ROTAS_AFIACAO_TOPBAR = {
@@ -17627,7 +17421,6 @@ ROTAS_AFIACAO_TOPBAR = {
     'minhas_incidencias',
     'afc',
     'rtf',
-    'armarios',
     'equipe',
     'editar',
     'historico',
@@ -17657,8 +17450,6 @@ if (
 ):
     renderizar_topbar_usinagem(tela)
 
-if tela in ROTAS_AFIACAO_TOPBAR and st.session_state.get('operador') and st.session_state.get('perfil') != 'centerless':
-    _v2_tela_conferencia()
 
 if tela == 'portal': tela_portal()
 elif tela == 'login': tela_login()
@@ -17673,7 +17464,6 @@ elif tela == 'checkup': tela_checkup()
 elif tela == 'minhas_incidencias': tela_minhas_incidencias()
 elif tela == 'afc': tela_afc()
 elif tela == 'rtf': tela_rtf()
-elif tela == 'armarios': tela_armarios()
 elif tela == 'equipe': tela_equipe()
 elif tela == 'editar': tela_editar()
 elif tela == 'historico': tela_historico()
