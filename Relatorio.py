@@ -3318,192 +3318,111 @@ def calcular_tempos_interrupcoes(df_all, palavra_chave):
 _EQUIPE_TURNOS = ["1° TURNO", "2° TURNO", "3° TURNO"]
 
 
+# Equipe: cadastro ativo persistente + histórico temporal independente.
+_EQ_NOME_SQL = "UPPER(TRIM(COALESCE(Nome,'')))"
+_EQ_TURNO_SQL = "UPPER(REPLACE(TRIM(COALESCE(Turno,'')), 'º', '°'))"
+
+
 def _equipe_garantir_persistencia():
-    if not tabela_existe(ARQUIVO_EQUIPE):
-        return
-
-    df = carregar_tabela(
-        ARQUIVO_EQUIPE,
-        colunas_padrao=["Tipo", "Nome"],
-        dtype=str,
-    ).copy()
-
-    if df.empty:
-        return
-
-    alterou = False
-
-    if "Tipo" not in df.columns:
-        df["Tipo"] = ""
-        alterou = True
-    if "Nome" not in df.columns:
-        df["Nome"] = ""
-        alterou = True
-
-    turno_migracao = get_turno_logico()[1]
-
-    if "Turno" not in df.columns:
-        df["Turno"] = turno_migracao
-        alterou = True
-    else:
-        vazio = df["Turno"].fillna("").astype(str).str.strip().eq("")
-        if vazio.any():
-            df.loc[vazio, "Turno"] = turno_migracao
-            alterou = True
-
-    if "Data_Cadastro" not in df.columns:
-        df["Data_Cadastro"] = datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M")
-        alterou = True
-
-    if "Operador_Cadastro" not in df.columns:
-        df["Operador_Cadastro"] = "MIGRADO"
-        alterou = True
-
-    for col in [
-        "Tipo", "Nome", "Turno",
-        "Data_Cadastro", "Operador_Cadastro"
-    ]:
-        df[col] = df[col].fillna("").astype(str).str.strip()
-
-    df["Nome"] = df["Nome"].str.upper()
-
-    if alterou:
-        salvar_tabela(
-            df[
-                [
-                    "Tipo",
-                    "Nome",
-                    "Turno",
-                    "Data_Cadastro",
-                    "Operador_Cadastro",
-                ]
-            ],
-            ARQUIVO_EQUIPE,
-            modo="replace",
-        )
+    cache = _runtime_db_cache()
+    with cache['lock']:
+        trava = cache.setdefault('equipe_schema_lock_v4', threading.RLock())
+    with trava:
+        if cache.get('equipe_schema_ok_v4'):
+            return
+        tab = _quote_identifier(ARQUIVO_EQUIPE)
+        turso_request(f'CREATE TABLE IF NOT EXISTS {tab} (Tipo TEXT, Nome TEXT, Turno TEXT, Data_Cadastro TEXT, Operador_Cadastro TEXT)', want_rows=False)
+        colunas = {str(r['name']).lower() for r in _v2_select(f'PRAGMA table_info({tab})').to_dict('records')}
+        for col in ('Tipo', 'Nome', 'Turno', 'Data_Cadastro', 'Operador_Cadastro'):
+            if col.lower() not in colunas:
+                turso_request(f'ALTER TABLE {tab} ADD COLUMN {_quote_identifier(col)} TEXT', want_rows=False)
+        # Preserva a tabela e os rowids existentes; não usa replace.
+        _v2_transacao([
+            ("CREATE TABLE IF NOT EXISTS afiacao_equipe_meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL)", []),
+            ("CREATE TABLE IF NOT EXISTS afiacao_equipe_eventos (id INTEGER PRIMARY KEY AUTOINCREMENT, instante TEXT NOT NULL, turno TEXT NOT NULL, nome TEXT NOT NULL, tipo TEXT, acao TEXT NOT NULL, operador TEXT)", []),
+            ("CREATE INDEX IF NOT EXISTS afiacao_equipe_eventos_turno_data ON afiacao_equipe_eventos(turno,instante,id)", []),
+            (f"UPDATE {tab} SET Turno=? WHERE TRIM(COALESCE(Turno,''))=''", [get_turno_logico()[1]]),
+            (f"UPDATE {tab} SET Data_Cadastro=COALESCE(NULLIF(TRIM(Data_Cadastro),''),?), Operador_Cadastro=COALESCE(NULLIF(TRIM(Operador_Cadastro),''),'MIGRADO') WHERE TRIM(COALESCE(Data_Cadastro,''))='' OR TRIM(COALESCE(Operador_Cadastro,''))=''", [datetime.now(FUSO_BR).strftime('%d/%m/%Y %H:%M')]),
+            (f"INSERT INTO afiacao_equipe_eventos(instante,turno,nome,tipo,acao,operador) SELECT {_V2_CLOCK},{_EQ_TURNO_SQL},{_EQ_NOME_SQL},Tipo,'BASE',Operador_Cadastro FROM {tab} WHERE {_EQ_NOME_SQL}<>'' AND NOT EXISTS (SELECT 1 FROM afiacao_equipe_meta WHERE chave='inicio') ORDER BY rowid", []),
+            (f"INSERT OR IGNORE INTO afiacao_equipe_meta VALUES ('inicio',{_V2_CLOCK})", []),
+        ])
+        _marcar_tabela_existe(ARQUIVO_EQUIPE, True)
+        _invalidar_cache_turso(ARQUIVO_EQUIPE)
+        cache['equipe_schema_ok_v4'] = True
 
 
 def _equipe_carregar_com_id():
     _equipe_garantir_persistencia()
-
-    colunas = [
-        "_id", "Tipo", "Nome", "Turno",
-        "Data_Cadastro", "Operador_Cadastro"
-    ]
-
-    if not tabela_existe(ARQUIVO_EQUIPE):
-        return pd.DataFrame(columns=colunas)
-
-    try:
-        tab = _quote_identifier(ARQUIVO_EQUIPE)
-        result = turso_request(
-            f"""SELECT
-                    rowid AS "_id",
-                    "Tipo",
-                    "Nome",
-                    "Turno",
-                    "Data_Cadastro",
-                    "Operador_Cadastro"
-                FROM {tab}
-                ORDER BY "Turno", "Nome", rowid""",
-            want_rows=True,
-        )
-
-        cols = [c.get("name") for c in result.get("cols", [])]
-        rows = [
-            [_turso_decode(v) for v in row]
-            for row in result.get("rows", [])
-        ]
-        df = pd.DataFrame(rows, columns=cols)
-
-        if df.empty:
-            return pd.DataFrame(columns=colunas)
-
-        for col in colunas:
-            if col not in df.columns:
-                df[col] = ""
-
-        return df[colunas]
-    except Exception:
-        return pd.DataFrame(columns=colunas)
-
-
-def _equipe_remover_id(rowid):
-    if not tabela_existe(ARQUIVO_EQUIPE):
-        return
-
     tab = _quote_identifier(ARQUIVO_EQUIPE)
-    turso_request(
-        f'DELETE FROM {tab} WHERE rowid=?',
-        [int(rowid)],
-        want_rows=False,
-    )
+    colunas = ['_id','Tipo','Nome','Turno','Data_Cadastro','Operador_Cadastro']
+    df = _v2_select(f'SELECT rowid AS "_id", Tipo, {_EQ_NOME_SQL} AS Nome, {_EQ_TURNO_SQL} AS Turno, Data_Cadastro, Operador_Cadastro FROM {tab} ORDER BY rowid')
+    if df.empty:
+        return pd.DataFrame(columns=colunas)
+    # Uma pessoa por turno na tela; duplicatas antigas são tratadas na remoção.
+    return df.drop_duplicates(['Nome','Turno'], keep='last').sort_values(['Turno','Nome'])[colunas].reset_index(drop=True)
+
+
+def _equipe_remover_id(rowid, nome=None, turno=None):
+    _equipe_garantir_persistencia()
+    tab = _quote_identifier(ARQUIVO_EQUIPE)
+    if nome is None or turno is None:
+        df = _v2_select(f'SELECT {_EQ_NOME_SQL} AS Nome,{_EQ_TURNO_SQL} AS Turno FROM {tab} WHERE rowid=?',[int(rowid)])
+        if df.empty: raise RuntimeError('Registro já removido. Atualize a lista.')
+        nome, turno = df.iloc[0]['Nome'], df.iloc[0]['Turno']
+    nome = str(nome).strip().upper(); turno = str(turno).strip().replace('º','°').upper()
+    if not nome or turno not in _EQUIPE_TURNOS: raise RuntimeError('Seleção inválida.')
+    operador = str(st.session_state.get('operador') or 'SISTEMA')
+    filtro = f'{_EQ_NOME_SQL}=? AND {_EQ_TURNO_SQL}=?'
+    # Confere a identidade selecionada para não excluir outra pessoa por rowid reutilizado.
+    _v2_transacao([
+        (f"INSERT INTO afiacao_equipe_eventos(instante,turno,nome,tipo,acao,operador) SELECT {_V2_CLOCK},?,?,Tipo,'REMOVIDO',? FROM {tab} WHERE {filtro} ORDER BY rowid DESC LIMIT 1", [turno,nome,operador,nome,turno]),
+        (f'DELETE FROM {tab} WHERE {filtro}', [nome,turno]),
+    ])
     _invalidar_cache_turso(ARQUIVO_EQUIPE)
+    if not _v2_select(f'SELECT 1 FROM {tab} WHERE {filtro} LIMIT 1',[nome,turno]).empty:
+        raise RuntimeError('O colaborador ainda consta no banco. Atualize e confira antes de repetir.')
 
 
 def _equipe_salvar_persistente(tipo, nome, turno):
-    tipo = str(tipo or "").strip()
-    nome = str(nome or "").strip().upper()
-    turno = str(turno or "").strip()
-
-    if not nome:
-        raise RuntimeError("Informe o nome do colaborador.")
-    if turno not in _EQUIPE_TURNOS:
-        raise RuntimeError("Selecione um turno válido.")
-
-    agora = datetime.now(FUSO_BR).strftime("%d/%m/%Y %H:%M")
-    operador = str(
-        st.session_state.get("operador", "SISTEMA") or "SISTEMA"
-    ).strip()
-
-    if not tabela_existe(ARQUIVO_EQUIPE):
-        salvar_csv(
-            {
-                "Tipo": tipo,
-                "Nome": nome,
-                "Turno": turno,
-                "Data_Cadastro": agora,
-                "Operador_Cadastro": operador,
-            },
-            ARQUIVO_EQUIPE,
-        )
-        return "incluido"
-
+    tipo = str(tipo or '').strip(); nome = str(nome or '').strip().upper()
+    turno = str(turno or '').strip().replace('º','°').upper()
+    if not nome: raise RuntimeError('Informe o nome do colaborador.')
+    if turno not in _EQUIPE_TURNOS: raise RuntimeError('Selecione um turno válido.')
     _equipe_garantir_persistencia()
-    df = _equipe_carregar_com_id()
+    tab = _quote_identifier(ARQUIVO_EQUIPE)
+    agora = datetime.now(FUSO_BR).strftime('%d/%m/%Y %H:%M')
+    operador = str(st.session_state.get('operador') or 'SISTEMA')
+    filtro = f'{_EQ_NOME_SQL}=? AND {_EQ_TURNO_SQL}=?'
+    existente = not _v2_select(f'SELECT 1 FROM {tab} WHERE {filtro} LIMIT 1',[nome,turno]).empty
+    _v2_transacao([
+        (f'UPDATE {tab} SET Tipo=?,Nome=?,Turno=?,Data_Cadastro=?,Operador_Cadastro=? WHERE {filtro}', [tipo,nome,turno,agora,operador,nome,turno]),
+        (f'INSERT INTO {tab}(Tipo,Nome,Turno,Data_Cadastro,Operador_Cadastro) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM {tab} WHERE {filtro})', [tipo,nome,turno,agora,operador,nome,turno]),
+        (f"INSERT INTO afiacao_equipe_eventos(instante,turno,nome,tipo,acao,operador) VALUES ({_V2_CLOCK},?,?,?,'REGISTRADO',?)", [turno,nome,tipo,operador]),
+    ])
+    _invalidar_cache_turso(ARQUIVO_EQUIPE)
+    return 'atualizado' if existente else 'incluido'
 
-    existente = df[
-        df["Nome"].astype(str).str.upper().eq(nome)
-        & df["Turno"].astype(str).eq(turno)
-    ]
 
-    if not existente.empty:
-        rowid = int(existente.iloc[-1]["_id"])
-        tab = _quote_identifier(ARQUIVO_EQUIPE)
-        turso_request(
-            f"""UPDATE {tab}
-                SET
-                    "Tipo"=?,
-                    "Data_Cadastro"=?,
-                    "Operador_Cadastro"=?
-                WHERE rowid=?""",
-            [tipo, agora, operador, rowid],
-            want_rows=False,
-        )
-        _invalidar_cache_turso(ARQUIVO_EQUIPE)
-        return "atualizado"
+def _equipe_fotografia(turno, instante):
+    # Não atribui ausências atuais a turnos antigos. O histórico começa na migração.
+    _equipe_garantir_persistencia()
+    inicio = _eco_select("SELECT valor FROM afiacao_equipe_meta WHERE chave='inicio'",ttl=300).iloc[0,0]
+    corte = _v2_iso(instante)
+    if corte <= str(inicio):
+        return {'disponivel': False, 'motivo': 'Histórico de ausências ainda não existia neste horário.'}
+    df = _eco_select("""SELECT nome AS Nome,tipo AS Tipo FROM (
+        SELECT nome,tipo,acao,ROW_NUMBER() OVER (PARTITION BY nome ORDER BY instante DESC,id DESC) AS rn
+        FROM afiacao_equipe_eventos WHERE turno=? AND instante<?
+        ) WHERE rn=1 AND acao<>'REMOVIDO' ORDER BY nome""",[turno,corte],ttl=15)
+    return {'disponivel': True, 'nomes': df.to_dict('records')}
 
-    salvar_csv(
-        {
-            "Tipo": tipo,
-            "Nome": nome,
-            "Turno": turno,
-            "Data_Cadastro": agora,
-            "Operador_Cadastro": operador,
-        },
-        ARQUIVO_EQUIPE,
-    )
-    return "incluido"
+
+def _equipe_fotografia_segura(turno, instante):
+    try:
+        return _equipe_fotografia(turno, instante)
+    except Exception:
+        # Uma falha na equipe não impede o fechamento operacional.
+        return {'disponivel': False, 'motivo': 'Não foi possível consultar o histórico de ausências.', 'reconsultar': True}
 
 
 def _equipe_do_turno(turno):
@@ -14911,6 +14830,8 @@ def tela_rtf():
 def tela_equipe():
     botao_navegar("⬅️ Voltar ao Menu", 'menu')
     st.markdown("#### 👥 Gestão de Equipe / Ausências")
+    if st.session_state.get("equipe_msg_v4"):
+        st.success(st.session_state.pop("equipe_msg_v4"))
 
     st.markdown(
         "<div style='padding:10px 12px;border-radius:12px;"
@@ -15035,43 +14956,25 @@ def tela_equipe():
                 hide_index=True,
             )
 
-            mapa = {}
-            for _, row in df_turno.iterrows():
-                rid = int(row["_id"])
-                label = f"{row['Nome']} — {row['Tipo']}"
-                if label in mapa.values():
-                    label += f" · #{rid}"
-                mapa[rid] = label
-
-            c_sel, c_del = st.columns([2.5, 1])
-
-            escolhido = c_sel.selectbox(
-                "Selecione para remover:",
-                options=list(mapa.keys()),
-                format_func=lambda rid, _mapa=mapa: _mapa[rid],
-                key=f"equipe_remover_sel_{turno_nome}",
-            )
-
-            confirmar = c_del.checkbox(
-                "Confirmar",
-                key=f"equipe_remover_conf_{turno_nome}",
-            )
-
-            if c_del.button(
-                "🗑️ Remover do turno",
-                key=f"equipe_remover_btn_{turno_nome}",
-                use_container_width=True,
-                disabled=not confirmar,
-            ):
-                try:
-                    nome_removido = mapa.get(escolhido, "Registro")
-                    _equipe_remover_id(escolhido)
-                    st.success(
-                        f"✅ {nome_removido} removido do {turno_nome}."
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Não foi possível remover: {exc}")
+            mapa = {str(row['Nome']): str(row['Tipo']) for _,row in df_turno.iterrows()}
+            with st.form(f"equipe_remocao_{turno_nome}", clear_on_submit=True):
+                escolhido = st.selectbox(
+                    "Selecione quem retornou ou deve sair da lista:",
+                    options=[''] + list(mapa),
+                    format_func=lambda nome: f"{nome} — {mapa[nome]}" if nome in mapa else 'Selecione um colaborador',
+                    key=f"equipe_remover_nome_v4_{turno_nome}",
+                )
+                remover = st.form_submit_button("🗑️ Remover do turno", use_container_width=True)
+            if remover:
+                if not escolhido:
+                    st.warning('Selecione um colaborador antes de remover.')
+                else:
+                    try:
+                        _equipe_remover_id(None, escolhido, turno_nome)
+                        st.session_state['equipe_msg_v4'] = f'✅ {escolhido} removido do {turno_nome}.'
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Não foi possível remover: {exc}")
 
 
 def _normalizar_hora_edicao(valor):
@@ -17074,7 +16977,7 @@ def _v2_resumo_estado(df):
 def _v2_abertura(ini, implantacao):
     base = _v2_estado_antes(ini)
     _, turno = get_turno_logico(ini)
-    return {'data':ini.strftime('%d/%m/%Y'), 'turno':turno, 'inicio':_v2_iso(ini), 'fim':_v2_iso(ini+timedelta(hours=8)), 'parcial':ini < implantacao, 'maquinas':_v2_resumo_estado(base), 'programadas':[r for r in _v2_resumo_estado(base[base.Status.map(lambda s: bool(_classificar_preparacao_home(s)))])] if not base.empty else []}
+    return {'data':ini.strftime('%d/%m/%Y'), 'turno':turno, 'inicio':_v2_iso(ini), 'fim':_v2_iso(ini+timedelta(hours=8)), 'parcial':ini < implantacao, 'equipe':_equipe_fotografia_segura(turno,ini), 'maquinas':_v2_resumo_estado(base), 'programadas':[r for r in _v2_resumo_estado(base[base.Status.map(lambda s: bool(_classificar_preparacao_home(s)))])] if not base.empty else []}
 
 
 def _v2_fechamento(ini, fim, implantacao):
@@ -17106,7 +17009,7 @@ def _v2_fechamento(ini, fim, implantacao):
             acumular(quando); cursor=quando; status=str(row['Status']); ref_status=row['instante']
         acumular(fim)
         duracoes.append({'Máquina':maq, **{k:round(v/60,2) for k,v in acumulado.items()}})
-    return {'data':ini.strftime('%d/%m/%Y'),'turno':get_turno_logico(ini)[1],'inicio':_v2_iso(ini),'parcial':ini < implantacao, 'maquinas':_v2_resumo_estado(final), 'extras':_v2_extras(ini, ini+timedelta(hours=8), base,eventos), 'eventos':eventos.to_dict('records'), 'minutos':duracoes, 'ate':_v2_iso(fim)}
+    return {'data':ini.strftime('%d/%m/%Y'),'turno':get_turno_logico(ini)[1],'inicio':_v2_iso(ini),'parcial':ini < implantacao, 'equipe':_equipe_fotografia_segura(get_turno_logico(ini)[1],fim), 'maquinas':_v2_resumo_estado(final), 'extras':_v2_extras(ini, ini+timedelta(hours=8), base,eventos), 'eventos':eventos.to_dict('records'), 'minutos':duracoes, 'ate':_v2_iso(fim)}
 
 
 def _v2_atualizar_turnos():
@@ -17538,9 +17441,30 @@ def _rel_wpp_formatar(linhas):
     return '\n'.join(saida).strip()
 
 
+def _rel_wpp_equipe(linhas, rel, abertura=False):
+    linhas += ['', '👥 *EQUIPE / AUSÊNCIAS*']
+    foto = rel.get('equipe')
+    if foto is None or foto.get('reconsultar'):
+        try:
+            instante = _v2_dt(rel['inicio'] if abertura else rel['ate'])
+            foto = _equipe_fotografia_segura(rel['turno'], instante)
+        except Exception:
+            foto = {'disponivel': False, 'motivo': 'Histórico de ausências indisponível para este relatório.'}
+    if not foto.get('disponivel'):
+        linhas.append(foto.get('motivo','Histórico de ausências indisponível.'))
+        return
+    nomes = foto.get('nomes',[])
+    linhas.append(f"Total de colaboradores registrados: {len(nomes)}")
+    if not nomes:
+        linhas.append('Nenhuma ausência ou afastamento registrado.')
+    for r in nomes:
+        linhas.append(f"• *{r.get('Nome','')}* — {r.get('Tipo','')}")
+
+
 def _v2_relatorio_texto(rel,titulo,abertura=None):
     linhas=_rel_wpp_cabecalho(rel,titulo)
     _rel_wpp_resumo(linhas,rel.get('maquinas',[]))
+    _rel_wpp_equipe(linhas,rel,abertura='programadas' in rel)
     if 'programadas' in rel:
         linhas += ['', f"📥 *PREPARAÇÕES RECEBIDAS:* {len(rel['programadas'])}"]
     if 'eventos' in rel:
@@ -17564,6 +17488,7 @@ def _v2_relatorio_texto(rel,titulo,abertura=None):
 
 def _v2_relatorio_detalhado(abertura,rel,fechado,completo=True):
     linhas=_rel_wpp_cabecalho(rel,'RELATÓRIO DETALHADO' if fechado else 'RELATÓRIO DETALHADO — PRÉVIA')
+    _rel_wpp_equipe(linhas,rel)
     linhas += ['', '⏱️ *TEMPOS DE SETUP E REPASSES*','Tempos dentro do turno, conforme instantes registrados no sistema.']
     ciclos=_rel_wpp_ciclos(abertura,rel)
     linhas += _rel_wpp_ciclos_linhas(ciclos,True)
@@ -17615,7 +17540,8 @@ def _rel_wpp_copiar(texto, chave, nome):
 
 
 def _v2_render_relatorios():
-    if st.session_state.get('perfil')!='adm': _usi_aviso_escuro('Relatórios de gestão disponíveis para administração.', tipo="info"); return
+    if not (st.session_state.get('perfil')=='adm' or (st.session_state.get('perfil')=='preparador' and st.session_state.get('setor_usuario')=='TECNICO')):
+        _usi_aviso_escuro('Relatórios de turno disponíveis para gestão e técnicos.', tipo="info"); return
     try:
         turnos_em_dia = _v2_atualizar_turnos()
         if not turnos_em_dia:
@@ -17650,11 +17576,15 @@ def _v2_render_relatorios():
         with st.expander('📊 Ver tabelas e dados do turno'):
             for titulo,chave in [('Máquinas no fim do período','maquinas'),('Preparações extras','extras'),('Minutos por situação','minutos'),('Eventos do período','eventos')]:
                 st.markdown('**'+titulo+'**'); st.dataframe(pd.DataFrame(final.get(chave,[])),hide_index=True,use_container_width=True)
-        st.caption('Ausências da equipe não foram armazenadas nas fotografias históricas; consulte a aba Equipe para a situação atual.')
+        st.caption('Ausências consideradas conforme o horário do relatório. Turnos anteriores ao novo histórico podem não possuir esses dados.')
     except Exception as exc: _usi_aviso_escuro(f'Não foi possível gerar os relatórios: {exc}', tipo="error")
 
 
 def _v2_pulso_turno():
+    try:
+        _equipe_garantir_persistencia()
+    except Exception as exc:
+        _usi_aviso_escuro(f'Histórico de equipe indisponível: {exc}', tipo="warning")
     try: executar_manutencao_periodica()
     except Exception as exc: _usi_aviso_escuro(f'Fechamento pendente, nova tentativa automática: {exc}', tipo="warning")
 
