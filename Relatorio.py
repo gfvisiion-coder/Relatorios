@@ -4406,6 +4406,21 @@ def _programacao_resolver_dados(maq_id, setor, status, op_digitada='', item_digi
     return op, item
 
 
+def _programacao_dados_agendamento(maq_id, setor, status, op_digitada='', item_digitado='', tipo='COMPLETA'):
+    """Agendamento futuro aceita OP/item vazios; início continua validando os dados."""
+    if tipo == 'COMPLETA':
+        return _programacao_codigo(op_digitada), _programacao_codigo(item_digitado)
+    # Guia e sequência usam exclusivamente dados da produção atual.
+    # Se não estiverem disponíveis neste momento, serão resolvidos ao iniciar.
+    try:
+        op_atual, item_atual = _programacao_guia_atual(maq_id, setor, status)
+    except Exception:
+        op_atual, item_atual = '', ''
+    if tipo == 'GUIA':
+        return op_atual, item_atual
+    return _programacao_codigo(op_digitada), item_atual
+
+
 def painel_controle_maquina(maq_id, setor):
     st.markdown("<script>window.scrollTo({ top: 0, behavior: 'smooth' });</script>", unsafe_allow_html=True)
     with st.container():
@@ -5107,7 +5122,7 @@ def painel_controle_maquina(maq_id, setor):
                     placeholder="Ex: 12:30"
                 )
                 is_agendado = st.toggle("Marcar como Agendamento Futuro", value=True)
-                st.caption("Agendamento futuro usa a próxima ocorrência do horário informado, inclusive no dia seguinte. Desmarque para uma preparação já aguardando.")
+                st.caption("Agendamento futuro usa a próxima ocorrência do horário informado, inclusive no dia seguinte. OP e item são opcionais nesse agendamento. Desmarque para uma preparação já aguardando, com os dados necessários preenchidos.")
 
                 prep_sugerido = st.text_input(
                     "🧑‍🔧 Sugerir Preparador (Opcional):",
@@ -5153,13 +5168,13 @@ def painel_controle_maquina(maq_id, setor):
                         )
 
                     st.markdown("📋 **Dados da próxima operação**")
-                    ordem_atual = st.text_input("Próxima Ordem (OP):", value=op_pre, placeholder="Ex: 5010883183", key=f"prog_op_manual_{maq_id}")
+                    ordem_atual = st.text_input("Próxima Ordem (OP) — opcional no agendamento:", value=op_pre, placeholder="Ex: 5010883183", key=f"prog_op_manual_{maq_id}")
                     if is_afc_seq:
                         item_atual = ''
-                        st.info('SEQUÊNCIA AFC: somente a OP muda. O material atual é mantido automaticamente.')
+                        st.info('SEQUÊNCIA AFC: a nova OP é opcional no agendamento e obrigatória no início. O material atual será mantido.')
                     else:
-                        item_atual = st.text_input("Próximo Item:", value=item_pre, placeholder="Ex: 337424", key=f"prog_item_manual_{maq_id}")
-                        st.caption("Informe a ordem e o item que entrarão na próxima operação. Não depende de armário.")
+                        item_atual = st.text_input("Próximo Item — opcional no agendamento:", value=item_pre, placeholder="Ex: 337424", key=f"prog_item_manual_{maq_id}")
+                        st.caption("No agendamento futuro, a OP e o item podem ficar em branco. Complete os dados necessários ao iniciar a preparação.")
                 else:
                     prog_status_prep = "SIM (Programa OK)"
                     ordem_atual, item_atual = '', ''
@@ -5174,7 +5189,7 @@ def painel_controle_maquina(maq_id, setor):
                     hora_validada = _normalizar_horario_agendamento(hora_relatorio)
                     if not hora_validada:
                         st.error("⚠️ Informe um horário válido (HH:MM).")
-                    elif not is_guia and (not _programacao_codigo(ordem_atual) or (not is_afc_seq and not _programacao_codigo(item_atual))):
+                    elif not is_agendado and not is_guia and (not _programacao_codigo(ordem_atual) or (not is_afc_seq and not _programacao_codigo(item_atual))):
                         st.error("⚠️ Informe a próxima OP e, quando houver troca de material, o próximo item.")
                     elif prep_sugerido.strip() and not is_guia and prog_status_prep == "-- Vá até a máquina e verifique --":
                         st.error("⚠️ Como você sugeriu um preparador, é OBRIGATÓRIO verificar na máquina se o Programa está OK!")
@@ -5213,7 +5228,9 @@ def painel_controle_maquina(maq_id, setor):
                             st_final = f"AGUARDANDO PREPARADOR - {detalhe_setup}"
 
                         try:
-                            ordem_limpa, item_limpa = _programacao_resolver_dados(maq_id, setor, st_atual, ordem_atual, item_atual, 'GUIA' if is_guia else 'SEQUÊNCIA' if is_afc_seq else 'COMPLETA')
+                            tipo_dados = 'GUIA' if is_guia else 'SEQUÊNCIA' if is_afc_seq else 'COMPLETA'
+                            resolver = _programacao_dados_agendamento if is_agendado else _programacao_resolver_dados
+                            ordem_limpa, item_limpa = resolver(maq_id, setor, st_atual, ordem_atual, item_atual, tipo_dados)
                         except Exception as exc:
                             st.error(str(exc))
                             return
