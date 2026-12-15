@@ -14731,6 +14731,7 @@ def tela_equipe():
                 "Treinamento",
                 "Férias",
                 "Atestado",
+                "Folga",
             ],
             horizontal=True,
         )
@@ -17292,7 +17293,7 @@ def _rel_wpp_equipe(linhas, rel, abertura=False):
     nomes = foto.get('nomes',[])
     linhas.append(f"Total de colaboradores registrados: {len(nomes)}")
     if not nomes:
-        linhas.append('Nenhuma ausência ou afastamento registrado.')
+        linhas.append('Nenhuma ausência, afastamento ou folga registrada.')
     for r in nomes:
         linhas.append(f"• *{r.get('Nome','')}* — {r.get('Tipo','')}")
 
