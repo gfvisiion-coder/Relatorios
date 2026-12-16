@@ -4331,6 +4331,13 @@ def _programacao_op_item(status):
     return tag('Ordem'), tag('Novo Item') or tag('Item Atual') or tag('Item')
 
 
+def _programacao_dados_informados(status, op_digitada='', item_digitado=''):
+    """Aproveita os dados já salvos na programação; digitados válidos permitem corrigir."""
+    op_salva, item_salvo = _programacao_op_item(status)
+    return (_programacao_codigo(op_digitada) or op_salva,
+            _programacao_codigo(item_digitado) or item_salvo)
+
+
 def _programacao_tags_op_item(status, op, item, marcador='Novo Item'):
     """Substitui os dados sem duplicar OP ou Item no status."""
     texto = re.sub(r'\s*\[(?:Ordem|Novo Item|Item Atual|Item):[^\]]*\]', '', str(status or ''), flags=re.I).strip()
@@ -4339,6 +4346,21 @@ def _programacao_tags_op_item(status, op, item, marcador='Novo Item'):
     if item:
         texto += f' [{marcador}: {item}]'
     return texto.strip()
+
+
+def _programacao_status_sugestao(setor, status, nome, programa, op_digitada='', item_digitado=''):
+    """Persiste responsável, programa e dados da próxima operação no mesmo registro."""
+    tipo = _programacao_tipo(setor, status)
+    texto = re.sub(r'\s*\[(?:Prep\. Sugerido|Prog):[^\]]*\]', '', str(status or ''), flags=re.I).strip()
+    texto += f" [Prep. Sugerido: {nome.strip().upper()}] [Prog: {programa}]"
+    # Sugestão não pode apagar a data/hora ou as demais tags do agendamento.
+    # Guia mantém a OP e o material atuais; sequência altera apenas a OP.
+    if tipo == 'GUIA':
+        return texto
+    op, item = _programacao_dados_informados(status, op_digitada, item_digitado)
+    if tipo == 'SEQUÊNCIA':
+        _, item = _programacao_op_item(status)
+    return _programacao_tags_op_item(texto, op, item, 'Item Atual' if tipo == 'SEQUÊNCIA' else 'Novo Item')
 
 
 def _programacao_alvo_futuro(hora, agora):
@@ -5273,36 +5295,9 @@ def painel_controle_maquina(maq_id, setor):
                 )
                 is_comum = not is_guia and not is_seq
 
-                # Recupera a OP já gravada no agendamento/status.
-                ordem_status = ""
-                item_status = ""
+                # A programação é a fonte dos dados; não depende da sessão anterior.
+                ordem_status, item_status = _programacao_op_item(status_atual)
 
-                if "[Ordem:" in status_atual:
-                    try:
-                        ordem_status = (
-                            status_atual.split("[Ordem:")[1]
-                            .split("]")[0]
-                            .strip()
-                            .replace(".0", "")
-                            .lstrip("0")
-                        )
-                    except:
-                        ordem_status = ""
-
-                for marcador_item in ["[Novo Item:", "[Item Atual:", "[Item:"]:
-                    if marcador_item in status_atual:
-                        try:
-                            item_status = (
-                                status_atual.split(marcador_item)[1]
-                                .split("]")[0]
-                                .strip()
-                                .replace(".0", "")
-                                .lstrip("0")
-                            )
-                            break
-                        except:
-                            pass
-                
                 if is_guia:
                     prog_status_espera = "SIM (Programa OK)"
                 elif "[PROG: OK" in status_atual.upper():
@@ -5317,13 +5312,15 @@ def painel_controle_maquina(maq_id, setor):
                 nova_ordem_input = ""
                 item_entrada_auto = ""
                 if not is_guia:
-                    ordem_status, item_status = _programacao_op_item(status_atual)
-                    nova_ordem_input = st.text_input("Nova Ordem (OP) Entrando:", value=ordem_status, placeholder="Informe a OP", key=f"inicio_op_manual_{maq_id}")
+                    nova_ordem_input = st.text_input("Nova Ordem (OP) Entrando:", value=ordem_status, placeholder="Informe a OP", key=f"inicio_op_manual_{setor}_{maq_id}_{ordem_status}")
                     if is_seq:
-                        st.info('SEQUÊNCIA AFC: o material atual será mantido. Confirme somente a nova OP.')
+                        st.info('SEQUÊNCIA AFC: o material atual será mantido automaticamente.')
                     else:
-                        item_entrada_auto = st.text_input("Novo Item:", value=item_status, placeholder="Informe o item", key=f"inicio_item_manual_{maq_id}")
-                    st.caption("Se algum campo editável estiver vazio, complete antes de iniciar. Os dados podem ser corrigidos ao iniciar o setup.")
+                        item_entrada_auto = st.text_input("Novo Item:", value=item_status, placeholder="Informe o item", key=f"inicio_item_manual_{setor}_{maq_id}_{item_status}")
+                    if ordem_status and (is_seq or item_status):
+                        st.success("✅ Dados já salvos na programação. Não precisa digitar novamente; basta iniciar.")
+                    else:
+                        st.caption("Informe apenas os dados que ainda faltam. Ao sugerir, os dados preenchidos serão salvos para o início da preparação.")
                 else:
                     st.info("ℹ️ Preparação de Guia: a Ordem e o Item atuais serão mantidos. Nenhuma nova OP é necessária.")
 
@@ -5406,7 +5403,8 @@ def painel_controle_maquina(maq_id, setor):
                         except: pass
                         
                     try:
-                        op_seq, item_seq = _programacao_resolver_dados(maq_id, setor, st_atual_raw, nova_ordem_input, tipo='SEQUÊNCIA')
+                        op_informada, _ = _programacao_dados_informados(st_atual_raw, nova_ordem_input)
+                        op_seq, item_seq = _programacao_resolver_dados(maq_id, setor, st_atual_raw, op_informada, tipo='SEQUÊNCIA')
                     except Exception as exc:
                         st.error(str(exc))
                         return
@@ -5489,30 +5487,22 @@ def painel_controle_maquina(maq_id, setor):
                         info_atual = obter_info_maquina(maq_id, setor)
                         if info_atual:
                             raw_st = str(info_atual['Status'])
-                            raw_st = re.sub(r' \[Prep\. Sugerido:.*?\]', '', raw_st, flags=re.IGNORECASE)
-                            raw_st = re.sub(r' \[Prog:.*?\]', '', raw_st, flags=re.IGNORECASE)
-                            
                             val_prog = "OK" if "SIM" in prog_status_espera else "NOK"
-                            tag_prog = f" [Prog: {val_prog}]"
-                            
-                            if "AGENDADA PARA" in raw_st.upper():
-                                hora_agend = raw_st.upper().split("AGENDADA PARA")[1].strip().split(" ")[0]
-                                st_base = raw_st.upper().split(" AGENDADA PARA")[0]
-                                raw_st = f"{st_base} [Prep. Sugerido: {nome_input.strip().upper()}]{tag_prog} [AGENDADO:{hora_agend}]"
-                            elif "[AGENDADO:" in raw_st.upper(): 
-                                raw_st = raw_st.replace(" [AGENDADO:", f" [Prep. Sugerido: {nome_input.strip().upper()}]{tag_prog} [AGENDADO:")
-                            else: 
-                                raw_st += f" [Prep. Sugerido: {nome_input.strip().upper()}]{tag_prog}"
-                            
+                            raw_st = _programacao_status_sugestao(
+                                setor, raw_st, nome_input, val_prog,
+                                nova_ordem_input, item_entrada_auto
+                            )
+
                             hora_br_str = datetime.now(FUSO_BR).strftime("%H:%M")
                             salvar_csv({"Setor": setor, "Maquina": f"{setor} {maq_id}", "Operador": st.session_state['operador'], "Status": raw_st, "Hora": hora_br_str}, ARQUIVO_DADOS)
                             st.session_state['maq_ativa'] = None
                             del st.session_state[flow_key]
-                            st.success("✅ Sugestão e validação do programa atualizadas!")
+                            st.success("✅ Sugestão, dados da operação e validação do programa salvos!")
                             st.rerun()
                             
                 if btn_iniciar:
-                    if not is_guia and (not _programacao_codigo(nova_ordem_input) or (not is_seq and not _programacao_codigo(item_entrada_auto))):
+                    op_inicio, item_inicio = _programacao_dados_informados(status_atual, nova_ordem_input, item_entrada_auto)
+                    if not is_guia and (not op_inicio or (not is_seq and not item_inicio)):
                         st.error("⚠️ Informe a OP e, quando houver troca de material, o item.")
                     else:
                         nome_final = nome_input if nome_input.strip() else st.session_state['operador']
@@ -5528,7 +5518,8 @@ def painel_controle_maquina(maq_id, setor):
                                 _invalidar_cache_turso(ARQUIVO_DADOS)
                                 _usi_aviso_escuro('A programação foi alterada no banco. Reabra a máquina antes de iniciar.', tipo='warning')
                                 return
-                            op, item = _programacao_resolver_dados(maq_id, setor, estado_real, nova_ordem_input, item_entrada_auto)
+                            op_inicio, item_inicio = _programacao_dados_informados(estado_real, nova_ordem_input, item_entrada_auto)
+                            op, item = _programacao_resolver_dados(maq_id, setor, estado_real, op_inicio, item_inicio)
                             tags_prod = extrair_tags_producao(estado_real)
                             tags_prod = _programacao_tags_op_item(tags_prod, op, item, 'Item Atual' if is_guia or is_seq else 'Novo Item')
                             if is_guia or is_seq:
