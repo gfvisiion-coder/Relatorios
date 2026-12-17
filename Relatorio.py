@@ -7628,10 +7628,16 @@ def tela_centerless():
 # =============================================================
 
 def _selecionar_sistema(nome):
+    # O ambiente de teste tem autorização própria e nunca herda o perfil da produção.
+    st.session_state.pop("_teste_autorizado", None)
     st.session_state["sistema_selecionado"] = nome
     st.session_state["logout_realizado"] = False
 
-    if nome == "afiacao":
+    if nome == "teste":
+        for campo in ("operador", "turno", "setor_usuario", "perfil"):
+            st.session_state[campo] = ""
+        mudar_tela("teste_login")
+    elif nome == "afiacao":
         mudar_tela("login", forcar_rerun=True)
     else:
         mudar_tela("usinagem_login", forcar_rerun=True)
@@ -7662,13 +7668,13 @@ def tela_portal():
                 color:#8B8B98;
                 font-size:13px;
                 margin-top:9px;
-            ">Afiação e Usinagem compartilham o mesmo link, mas possuem acessos e dados independentes.</div>
+            ">Selecione Afiação, Usinagem ou a Plataforma de Teste.</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    c_afc, c_usi = st.columns(2, gap="large")
+    c_afc, c_usi, c_teste = st.columns(3, gap="large")
 
     with c_afc:
         st.markdown(
@@ -7738,6 +7744,133 @@ def tela_portal():
             on_click=_selecionar_sistema,
             args=("usinagem",),
         )
+
+
+    with c_teste:
+        st.markdown(
+            """
+            <div style="
+                min-height:220px;
+                padding:28px;
+                border-radius:20px;
+                border:1px solid #493717;
+                background:
+                    radial-gradient(circle at 90% 10%, rgba(245,158,11,.17), transparent 34%),
+                    linear-gradient(145deg,#19150F,#0E0C0A);
+            ">
+                <div style="font-size:30px">⚗️</div>
+                <div style="font-size:25px;font-weight:950;color:#F4F4F5;margin-top:14px;">
+                    PLATAFORMA DE TESTE
+                </div>
+                <div style="font-size:12px;color:#A1A1AA;margin-top:8px;line-height:1.6;">
+                    Ambiente separado para desenvolvimento e validação de novas funcionalidades.
+                </div>
+                <div style="margin-top:22px;color:#FBBF24;font-size:11px;font-weight:900;">
+                    ACESSO RESTRITO
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.button(
+            "ENTRAR NA PLATAFORMA DE TESTE",
+            key="portal_entrar_teste",
+            use_container_width=True,
+            on_click=_selecionar_sistema,
+            args=("teste",),
+        )
+
+
+# =============================================================
+# PLATAFORMA DE TESTE · ACESSO E ÁREA ISOLADA
+# =============================================================
+# Código inicial solicitado, mantido como hash no servidor. Para trocar o
+# código sem editar o app, defina PLATAFORMA_TESTE_CODIGO nos Secrets do
+# Streamlit ou como variável de ambiente. Não há cookie de login de teste.
+_TESTE_CODIGO_HASH_INICIAL = "c62e30b4999d52a7019da2c3b1002d04d2ac4e4bb16c5038c3ea6db67b4ddaa5"
+
+
+def _teste_codigo_hash():
+    codigo = os.getenv("PLATAFORMA_TESTE_CODIGO")
+    try:
+        codigo = st.secrets.get("PLATAFORMA_TESTE_CODIGO", codigo)
+    except Exception:
+        pass
+    if codigo is None:
+        return _TESTE_CODIGO_HASH_INICIAL
+    # Se configurado como vazio, desabilita o acesso.
+    if not str(codigo):
+        return None
+    return hashlib.sha256(str(codigo).encode("utf-8")).hexdigest()
+
+
+def _teste_validar_codigo(codigo):
+    esperado = _teste_codigo_hash()
+    if esperado is None:
+        return False
+    recebido = hashlib.sha256(str(codigo).encode("utf-8")).hexdigest()
+    return hmac.compare_digest(recebido, esperado)
+
+
+def _teste_acesso_autorizado():
+    return (
+        st.session_state.get("sistema_selecionado") == "teste"
+        and st.session_state.get("_teste_autorizado") is True
+    )
+
+
+def _sair_plataforma_teste():
+    st.session_state.pop("_teste_autorizado", None)
+    st.session_state["sistema_selecionado"] = ""
+    st.session_state["logout_realizado"] = True
+    for campo in ("operador", "turno", "setor_usuario", "perfil"):
+        st.session_state[campo] = ""
+    mudar_tela("portal")
+
+
+def tela_teste_login():
+    if _teste_acesso_autorizado():
+        mudar_tela("plataforma_teste", forcar_rerun=True)
+        return
+    st.button("← Sistemas", key="teste_login_voltar", on_click=_sair_plataforma_teste)
+    st.markdown("""
+    <div class="login-hero">
+        <div style="font-size:46px;">⚗️</div>
+        <div class="login-title">PLATAFORMA DE TESTE</div>
+        <p class="login-subtitle">Ambiente privado para validação de novas funcionalidades.</p>
+        <div class="login-pill">🔒 Acesso restrito</div>
+    </div>
+    """, unsafe_allow_html=True)
+    with st.form("teste_form_login", clear_on_submit=True):
+        codigo = st.text_input("Código de acesso:", type="password", key="teste_login_codigo", placeholder="Digite seu código...")
+        if st.form_submit_button("ACESSAR PLATAFORMA", type="primary", use_container_width=True):
+            if not _teste_validar_codigo(codigo):
+                st.error("⚠️ Código de acesso inválido.")
+                return
+            # Apenas esta sessão recebe acesso ao teste; nenhum perfil operacional.
+            st.session_state["sistema_selecionado"] = "teste"
+            st.session_state["_teste_autorizado"] = True
+            for campo in ("operador", "turno", "setor_usuario", "perfil"):
+                st.session_state[campo] = ""
+            mudar_tela("plataforma_teste", forcar_rerun=True)
+
+
+def tela_plataforma_teste():
+    # Proteção no próprio controlador, além da proteção das rotas.
+    if not _teste_acesso_autorizado():
+        st.session_state["sistema_selecionado"] = "teste"
+        st.session_state.pop("_teste_autorizado", None)
+        mudar_tela("teste_login", forcar_rerun=True)
+        return
+    c_titulo, c_sair = st.columns([4, 1])
+    c_titulo.markdown("## ⚗️ Plataforma de Teste")
+    c_sair.button("Sair", key="teste_sair", on_click=_sair_plataforma_teste, use_container_width=True)
+    st.success("Acesso autorizado.")
+    st.caption("Ambiente separado da operação real. Nenhum apontamento de produção será alterado por esta tela.")
+    st.divider()
+    st.info("Plataforma pronta. As funcionalidades de teste serão adicionadas aqui.")
+    # Adicionar as futuras funcionalidades exclusivamente neste ambiente.
+    # Não ler/gravar tabelas de produção nem chamar o pulso de fechamento.
 
 
 # =============================================================
@@ -17460,6 +17593,16 @@ if str(st.session_state.get('perfil','')).lower() == 'preset':
         pass
 if st.session_state.get('tela_atual') == 'armarios':
     st.session_state['tela_atual'] = 'checkup' if st.session_state.get('operador') else 'login'
+# O teste usa sessão independente. Impede acesso direto à tela sem autenticação.
+if st.session_state.get("tela_atual") == "plataforma_teste" and not _teste_acesso_autorizado():
+    st.session_state["sistema_selecionado"] = "teste"
+    st.session_state.pop("_teste_autorizado", None)
+    st.session_state["tela_atual"] = "teste_login"
+if st.session_state.get("sistema_selecionado") == "teste":
+    if st.session_state.get("tela_atual") not in ("teste_login", "plataforma_teste"):
+        st.session_state["tela_atual"] = "plataforma_teste" if _teste_acesso_autorizado() else "teste_login"
+else:
+    st.session_state.pop("_teste_autorizado", None)
 tela = st.session_state['tela_atual']
 
 ROTAS_AFIACAO_TOPBAR = {
@@ -17500,6 +17643,8 @@ if (
 
 
 if tela == 'portal': tela_portal()
+elif tela == 'teste_login': tela_teste_login()
+elif tela == 'plataforma_teste': tela_plataforma_teste()
 elif tela == 'login': tela_login()
 elif tela == 'usinagem_login': tela_usinagem_login()
 elif tela == 'usinagem_menu': tela_usinagem_menu()
