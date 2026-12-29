@@ -8118,7 +8118,8 @@ def _esc_hoje():
 
 
 def _esc_codigo():
-    valor = os.getenv("PLATAFORMA_ESCALAS_CODIGO", "")
+    # Código inicial para teste; defina um código forte nos Secrets para produção.
+    valor = os.getenv("PLATAFORMA_ESCALAS_CODIGO", "admin")
     try:
         valor = st.secrets.get("PLATAFORMA_ESCALAS_CODIGO", valor)
     except Exception:
