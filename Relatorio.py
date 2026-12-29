@@ -8166,7 +8166,7 @@ def tela_escalas_login():
     </div>
     """, unsafe_allow_html=True)
     if not _esc_codigo():
-        st.warning("A plataforma precisa de um código próprio. Configure PLATAFORMA_ESCALAS_CODIGO = "admin" nos Secrets do Streamlit (ou como variável de ambiente).")
+        st.warning("A plataforma precisa de um código próprio. Configure PLATAFORMA_ESCALAS_CODIGO nos Secrets do Streamlit (ou como variável de ambiente).")
         return
     espera = float(st.session_state.get("_esc_bloqueio", 0)) - time.monotonic()
     if espera > 0:
