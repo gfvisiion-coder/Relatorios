@@ -8127,7 +8127,7 @@ def _esc_abrir_direto():
     st.session_state["sistema_selecionado"] = "escalas"
     st.session_state["_esc_autorizado"] = True
     st.session_state["logout_realizado"] = False
-    st.session_state["esc_pro_abrir_amanha"] = int(st.session_state.get("esc_pro_turno",1) or 1)
+    st.session_state["esc_pro_abrir_hoje"] = int(st.session_state.get("esc_pro_turno",1) or 1)
     mudar_tela("plataforma_escalas")
 
 
@@ -8328,6 +8328,8 @@ def _esc_calendario(config,t):
 def _esc_cadastros(config,turno):
     st.subheader("Cadastro de colaboradores")
     st.caption("O calendário A–F já está configurado. Importe os 87 colaboradores (ambos os turnos) uma única vez ou cadastre as pessoas por equipe. Os dados pessoais ficam no banco, não no código.")
+    _esc_pro_form_novo(turno)
+    st.divider()
     with st.expander("Importar cadastro completo (12 equipes)",expanded=not any(v[-1]["integrantes"] for v in config.values())):
         f=st.file_uploader("Cadastro_Equipes_Afiacao.csv",type=["csv"],key="esc_import")
         txt=st.text_area("Ou cole o conteúdo do CSV",placeholder="Equipe;Nome;Matricula;Usuario;Funcao;Turno",height=100,key="esc_import_text")
@@ -8343,6 +8345,7 @@ def _esc_cadastros(config,turno):
             except ValueError as err:st.error(str(err))
             except Exception: _esc_invalidar();st.error("Não foi possível confirmar a gravação. Atualize e confira o cadastro.")
     st.divider()
+    st.subheader("Editar equipes existentes")
     eq=st.selectbox("Equipe",[e for e in _ESC_IDS if int(_ESC_COD[e][0])==turno],format_func=lambda e:_ESC_COD[e],key=f"esc_cad_eq_v2_{turno}")
     ini=st.date_input("Editar com vigência a partir de",value=max(_ESC_REF,_esc_hoje()),min_value=_ESC_REF,key="esc_cad_ini_v2")
     v=_esc_versao(config,eq,ini) or _esc_base(eq)
@@ -8718,7 +8721,7 @@ def _esc_pro_matriz(config,turno):
     filtro=b.selectbox("Função",["Todas","Operador CNC","Preparador"],key=f"esc_pro_skill_funcao_{turno}")
     lista=[n for n in sorted(ps) if (not busca or busca in n) and (filtro=="Todas" or ps[n]["funcao"]==filtro)]
     if not lista:st.info("Nenhum resultado.");return
-    st.caption("Ao salvar, o aplicativo abre o planejamento de amanhã e recalcula as sugestões com as skills registradas. Você pode voltar para completar outras avaliações.")
+    st.caption("Ao salvar, o aplicativo abre a projeção de amanhã se o layout de hoje já estiver salvo. Caso contrário, monte o layout de hoje primeiro.")
     rows=[{"Colaborador":n,"Equipe":ps[n]["equipe"],"Função":ps[n]["funcao"],
            "Afiação":_ESC_NIVEIS[_esc_pro_skill(sk,n,"AFC")],"Retífica":_ESC_NIVEIS[_esc_pro_skill(sk,n,"RTF")],
            "Máx. máquinas":sk.get(n,{}).get("limite",0)} for n in lista]
@@ -8734,8 +8737,11 @@ def _esc_pro_matriz(config,turno):
         try:
             dados={r["Colaborador"]:{"afc":rev[r["Afiação"]],"rtf":rev[r["Retífica"]],"limite":int(r["Máx. máquinas"])} for r in ed.to_dict("records")}
             n=_esc_pro_salvar_skills(dia,turno,dados,orig)
-            st.session_state["esc_pro_abrir_amanha"]=turno
-            st.session_state["_esc_msg"]=f"Matriz atualizada: {n} cadastro(s) alterado(s). Sugestão de amanhã recalculada com as skills salvas.";st.rerun()
+            if _esc_alocacoes(_esc_hoje(),turno):
+                st.session_state["esc_pro_abrir_amanha"]=turno
+            else:
+                st.session_state["esc_pro_abrir_hoje"]=turno
+            st.session_state["_esc_msg"]=f"Matriz atualizada: {n} cadastro(s) alterado(s). As sugestões usarão as skills salvas.";st.rerun()
         except (ValueError,TypeError,KeyError) as e:st.error(f"Revise as alterações: {e}")
         except Exception:st.error("Não foi possível confirmar a gravação. Atualize e confira.")
     st.caption("Os níveis representam sua avaliação atual. Não são atribuídos automaticamente nem utilizados para alterar o cargo do funcionário.")
@@ -9106,23 +9112,154 @@ def _esc_pro_preencher_vagas(draft,ps,antes,skills,limite,incertos,turno,dia,pro
                 _esc_pro_draft_update(draft,draft["dados"]+[{"maquina":m,"pessoa":escolhido} for m in selec])
 
 
+def _esc_pro_novo_colaborador(eq,inicio,pessoa,skills=None):
+    """Adiciona uma pessoa sem substituir a equipe ou perder versões anteriores."""
+    if not _esc_autorizado():raise PermissionError("Acesso não autorizado.")
+    if eq not in _ESC_IDS or inicio<_ESC_REF:raise ValueError("Equipe ou data de início inválida.")
+    p=_esc_cadastro_pessoa(pessoa["nome"],pessoa["funcao"],pessoa.get("matricula",""),pessoa.get("usuario",""))
+    if p["funcao"]=="Não definida":raise ValueError("Selecione uma função válida.")
+    with _esc_il_trava():
+        _esc_config_cache.clear();cfg=_esc_config()
+        # Confere todos os estados futuros, não só a versão vigente no dia da inclusão.
+        datas=sorted({inicio}|{v["inicio"] for vs in cfg.values() for v in vs if v["inicio"]>=inicio})
+        for d in datas:
+            for e in _ESC_IDS:
+                v=_esc_versao(cfg,e,d)
+                if not v:continue
+                for q in v["detalhes"].values():
+                    iguais=[rotulo for k,rotulo in (("nome","Nome"),("matricula","Matrícula"),("usuario","Usuário")) if p[k] and p[k]==q.get(k,"")]
+                    if iguais:
+                        raise ValueError(f"{', '.join(iguais)} já cadastrado(s): {q['nome']} · equipe {_ESC_COD[e]} em {d:%d/%m/%Y}. Edite a equipe existente em vez de duplicar.")
+        v=_esc_versao(cfg,eq,inicio) or _esc_base(eq)
+        # Uma versão inicial + acréscimo às versões futuras da equipe. Não altera outras pessoas.
+        versoes=[(inicio,v)]+[(r["inicio"],r) for r in cfg[eq] if r["inicio"]>inicio]
+        cmds=[]
+        for dia,r in versoes:
+            pessoas=list(r["detalhes"].values())+[p]
+            _esc_validar_pessoas(pessoas)
+            cmds.append(_esc_cmd_config(eq,dia,r["nome"],r["ciclo"],r["referencia"],pessoas))
+        if skills is not None:
+            if p["funcao"] not in ("Operador CNC","Preparador"):raise ValueError("Skills são usadas para operadores e preparadores.")
+            if skills["afc"] not in _ESC_NIVEIS or skills["rtf"] not in _ESC_NIVEIS or not 0<=skills["limite"]<=15:raise ValueError("Skills inválidas.")
+            # Não substitui avaliações anteriores sem que o usuário tenha escolhido novos níveis.
+            if skills!={"afc":-1,"rtf":-1,"limite":0}:
+                cmds.append((f"""INSERT INTO {_ESC_SKILL}(pessoa,afc,rtf,limite,atualizado) VALUES(?,?,?,?,?)
+                    ON CONFLICT(pessoa) DO UPDATE SET afc=excluded.afc,rtf=excluded.rtf,limite=excluded.limite,atualizado=excluded.atualizado""",
+                    [p["nome"],skills["afc"],skills["rtf"],skills["limite"],datetime.now(FUSO_BR).isoformat()]))
+        _v2_transacao(cmds);_esc_invalidar()
+        return p
+
+def _esc_pro_form_novo(turno):
+    with st.expander("Cadastrar novo colaborador",expanded=True):
+        st.caption("Inclua uma pessoa por vez. As demais pessoas, o calendário e os registros anteriores são mantidos. Matrícula e usuário são opcionais.")
+        prefixo=f"esc_novo_{turno}"
+        if st.session_state.pop(prefixo+"_limpar",False):
+            for campo in ("nome","mat","user","afc","rtf","limite"):
+                st.session_state.pop(prefixo+"_"+campo,None)
+        with st.form(prefixo+"_form",clear_on_submit=False):
+            nome=st.text_input("Nome completo",max_chars=120,key=prefixo+"_nome")
+            a,b,c=st.columns(3)
+            eq=a.selectbox("Equipe",[e for e in _ESC_IDS if int(_ESC_COD[e][0])==turno],format_func=lambda e:_ESC_COD[e],key=prefixo+"_eq")
+            funcao=b.selectbox("Função",["Operador CNC","Preparador","Líder","Técnico"],key=prefixo+"_funcao")
+            inicio=c.date_input("Vigência a partir de",value=max(_ESC_REF,_esc_hoje()),min_value=_ESC_REF,key=prefixo+"_inicio")
+            x,y=st.columns(2)
+            mat=x.text_input("Matrícula (opcional)",max_chars=24,key=prefixo+"_mat")
+            usuario=y.text_input("Usuário (opcional)",max_chars=30,key=prefixo+"_user")
+            st.caption("Skills iniciais (opcionais; consideradas somente para operadores e preparadores)")
+            a,b,c=st.columns(3)
+            afc=a.selectbox("Afiação",list(_ESC_NIVEIS),format_func=lambda v:_ESC_NIVEIS[v],key=prefixo+"_afc")
+            rtf=b.selectbox("Retífica",list(_ESC_NIVEIS),format_func=lambda v:_ESC_NIVEIS[v],key=prefixo+"_rtf")
+            limite=c.number_input("Máx. máquinas (0 = padrão)",min_value=0,max_value=15,value=0,step=1,key=prefixo+"_limite")
+            salvar=st.form_submit_button("Cadastrar colaborador",type="primary",use_container_width=True)
+        if salvar:
+            try:
+                p=_esc_cadastro_pessoa(nome,funcao,mat,usuario)
+                sk={"afc":afc,"rtf":rtf,"limite":int(limite)} if funcao in ("Operador CNC","Preparador") else None
+                p=_esc_pro_novo_colaborador(eq,inicio,p,sk)
+                st.session_state[prefixo+"_limpar"]=True
+                st.session_state["_esc_msg"]=f"{p['nome']} cadastrado(a) na equipe {_ESC_COD[eq]} a partir de {inicio:%d/%m/%Y}. Aparecerá nas listas do layout quando estiver escalado(a) para trabalho."
+                st.rerun()
+            except ValueError as e:st.error(str(e))
+            except Exception:_esc_invalidar();st.error("Não foi possível confirmar o cadastro. Confira a equipe antes de repetir.")
+
+def _esc_pro_mudar_data_layout(turno,dia):
+    st.session_state[f"esc_pro_dia_{turno}"]=dia
+
+def _esc_pro_consultar_colaborador(config,turno,dia,ps,dados,sk,limite,incertos,simul):
+    with st.expander("Consultar disponibilidade de um colaborador"):
+        # Inclui também pessoas de outra vigência ou turno para explicar a ausência na lista.
+        todos={}
+        for d in (dia,_esc_hoje()):
+            for t in (1,2):
+                todos.update(_esc_pessoas_turno(config,{},d,t))
+        todos.update(ps)
+        if not todos:st.caption("Nenhum colaborador cadastrado.");return
+        k=f"esc_pro_busca_disponib_{turno}_{dia}"
+        n=st.selectbox("Buscar colaborador pelo nome",[""]+sorted(todos),format_func=lambda n:f"{n} · {todos[n]['equipe']}" if n else "Selecione um colaborador",key=k)
+        if not n:return
+        p=ps.get(n)
+        if not p:
+            st.warning(f"{n} não pertence ao {turno}º turno na vigência de {dia:%d/%m/%Y}. Confira equipe, turno e data de entrada no cadastro.")
+            return
+        st.write(f"**{n} · {p['equipe']} · {p['funcao']}** — {dia:%d/%m/%Y}")
+        if p["status"]!="T":
+            st.warning(f"Indisponível nesta data: {_ESC_STATUS.get(p['status'],'Não definido')}. Por isso não aparece entre os responsáveis elegíveis.")
+            if not simul:
+                key=k+"_"+hashlib.sha256(n.encode()).hexdigest()[:8]
+                ok=st.checkbox("Confirmo que esta pessoa realmente trabalhará nesta data, como exceção à escala.",key=key+"_conf")
+                if st.button("Registrar trabalho excepcional",type="primary",disabled=not ok,key=key+"_reg"):
+                    try:
+                        _esc_pro_ausencia_lote(dia,dia,turno,[n],"T")
+                        st.session_state["_esc_msg"]=f"Trabalho excepcional registrado para {n} em {dia:%d/%m/%Y}.";st.rerun()
+                    except ValueError as e:st.error(str(e))
+                    except Exception:st.error("Não foi possível confirmar a gravação.")
+            return
+        if p["funcao"] not in ("Operador CNC","Preparador"):
+            st.info("Está disponível, mas sua função não é operador nem preparador. Não é incluído automaticamente nas listas de máquinas.")
+            return
+        ocup=set(a["maquina"] for a in dados if a["pessoa"]==n)
+        cap=_esc_pro_cap(sk,n,limite);q=len(ocup&_esc_il_maquinas_set())
+        st.success(f"Escalado para trabalho na data selecionada.")
+        if p["funcao"]=="Operador CNC":st.caption(f"Máquinas atribuídas: {q}/{cap}. Algumas listas excluem quem excederia esse limite.")
+        for s,rotulo in _ESC_SETORES.items():
+            nivel=_esc_pro_skill(sk,n,s)
+            if nivel<2 and nivel!=-1:motivo="Não elegível como responsável autônomo."
+            elif nivel==-1 and not incertos:motivo="Sem avaliação; a opção de skills provisórias está desativada."
+            elif nivel==-1:motivo="Elegível provisoriamente; confirme a qualificação."
+            else:motivo="Habilitado para o setor."
+            st.caption(f"{rotulo}: {_ESC_NIVEIS[nivel]} · {motivo}")
+        if ocup:st.write("Já atribuído: "+", ".join(_esc_pro_pos_label(m) for m in sorted(ocup)))
+
+
 def _esc_layout(config,turno):
     st.subheader("Planejamento de layout")
     st.caption(f"{_ESC_TURNOS[turno]} • Layout, histórico e distribuição exclusivos deste turno.")
     _esc_pro_importar_layout(turno)
+    hoje=_esc_hoje();amanha=hoje+timedelta(days=1)
+    st.markdown("**1. Monte o layout de hoje manualmente → 2. Confira a projeção de amanhã**")
+    x,y=st.columns(2)
+    x.button(f"HOJE · {hoje:%d/%m} · montar manualmente",key=f"esc_pro_btn_hoje_{turno}",use_container_width=True,on_click=_esc_pro_mudar_data_layout,args=(turno,hoje))
+    y.button(f"AMANHÃ · {amanha:%d/%m} · projetar",key=f"esc_pro_btn_amanha_{turno}",use_container_width=True,on_click=_esc_pro_mudar_data_layout,args=(turno,amanha))
     a,b,c=st.columns([1,1,1.2])
     if f"esc_pro_dia_{turno}" not in st.session_state:
-        st.session_state[f"esc_pro_dia_{turno}"]=_esc_hoje()+timedelta(days=1)
+        st.session_state[f"esc_pro_dia_{turno}"]=hoje
     dia=a.date_input("Data do planejamento",min_value=_ESC_REF,key=f"esc_pro_dia_{turno}")
     limite=int(b.number_input("Máximo de máquinas por operador",min_value=1,max_value=15,value=5,key=f"esc_pro_limite_{turno}"))
     incertos=c.checkbox("Permitir skills não avaliadas (provisório)",value=True,key=f"esc_pro_incertos_{turno}")
     atual=_esc_alocacoes(dia,turno)
-    ultima=_esc_pro_ultima_ref(dia,turno)
-    ref_padrao=ultima or max(_ESC_REF,dia-timedelta(days=1))
-    ref=None
-    if dia>_ESC_REF:
+    ref=None;base=[]
+    if dia==hoje:
+        st.info(f"HOJE · {hoje:%d/%m/%Y} · {turno}º turno. Monte ou edite manualmente e salve. O layout de amanhã será calculado a partir dele.")
+    elif dia==amanha:
+        ref=hoje;base=_esc_alocacoes(hoje,turno)
+        if not base:
+            st.warning(f"Salve primeiro a distribuição manual de hoje ({hoje:%d/%m}) no {turno}º turno. Amanhã não será projetado a partir de outro dia ou turno.")
+            return
+        st.success(f"AMANHÃ · {amanha:%d/%m/%Y} · projeção do layout salvo de HOJE ({hoje:%d/%m}), no {turno}º turno.")
+    elif dia>_ESC_REF:
+        ultima=_esc_pro_ultima_ref(dia,turno);ref_padrao=ultima or max(_ESC_REF,dia-timedelta(days=1))
         ref=st.date_input("Layout de referência do mesmo turno",value=ref_padrao,max_value=dia-timedelta(days=1),min_value=_ESC_REF,key=f"esc_pro_ref_{turno}_{dia}")
-    base=_esc_alocacoes(ref,turno) if ref else []
+        base=_esc_alocacoes(ref,turno)
     ex=_esc_excecoes(ref or dia,dia)
     ps0=_esc_pessoas_turno(config,ex,dia,turno)
     antes=_esc_pessoas_turno(config,ex,ref or dia,turno)
@@ -9136,23 +9273,29 @@ def _esc_layout(config,turno):
     drafts=st.session_state.setdefault("esc_pro_drafts_vagas",{})
     chave=f"{turno}:{dia.isoformat()}"
     fp=_esc_il_fingerprint(atual)
-    fonte=atual or base
+    forcar=bool(st.session_state.pop(f"esc_pro_nova_projecao_{turno}",False)) if dia==amanha else False
+    semente=base if forcar else atual or base
+    fonte=base if dia==amanha else atual or base
     assinatura=hashlib.sha256(json.dumps([sorted((n,p["status"],p["funcao"],p["equipe"]) for n,p in ps0.items()),{n:sk.get(n,{}) for n in ps0},limite,incertos,_esc_il_fingerprint(base),fp],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-    if chave not in drafts:
-        drafts[chave]={"dados":list(fonte),"fp":fp,"rev":0,"retirados":[]}
+    if chave not in drafts or forcar:
+        drafts[chave]={"dados":list(semente),"fp":fp,"rev":0,"retirados":[],"base_fp":_esc_il_fingerprint(base)}
         if len(drafts)>12:
             for k in list(drafts):
                 if k!=chave:drafts.pop(k);break
     real=_esc_pro_draft_vagas(drafts[chave],ps0)
     d=dict(real,dados=list(real["dados"]),retirados=list(real["retirados"])) if simul else real
     if simul:_esc_pro_draft_vagas(d,ps)
-    if not fonte:st.info(f"Nenhum layout anterior do {turno}º turno. Monte a primeira distribuição manualmente e salve.")
+    if not fonte:st.info(f"Nenhuma distribuição salva para esta data do {turno}º turno. Preencha manualmente e salve.")
     elif base:st.caption(f"Referência: {ref:%d/%m/%Y} · {turno}º turno. As posições dos disponíveis são mantidas; as dos ausentes ficam vagas.")
-    if atual:st.caption("Já existe layout salvo nesta data. As ausências registradas liberam as posições do rascunho, sem alterar o histórico.")
+    if atual:st.caption("Já existe layout salvo nesta data. O rascunho só substitui a distribuição salva quando você confirmar.")
+    if dia==amanha and real.get("base_fp")!=_esc_il_fingerprint(base):
+        st.warning("O layout de hoje foi alterado desde a criação deste rascunho. Use Projetar novamente a partir de hoje para atualizar o cenário.")
+    if dia==amanha and st.button("Projetar novamente a partir de hoje",disabled=bool(simul),key=f"esc_pro_reproj_{turno}_{dia}"):
+        real.update(dados=list(base),fp=fp,rev=real["rev"]+1,retirados=[],base_fp=_esc_il_fingerprint(base));_esc_pro_draft_vagas(real,ps0);st.rerun()
     if d["fp"]!=fp:st.warning("O layout salvo foi alterado por outro acesso. Recarregue antes de gravar.")
     st.caption("Folgas, férias, faltas e atestados são aplicados automaticamente. O técnico preenche as vagas e confirma a gravação.")
     if st.button("Recarregar layout salvo / referência",disabled=bool(simul),key=f"esc_pro_reset_vagas_{turno}_{dia}"):
-        real.update(dados=list(fonte),fp=fp,rev=real["rev"]+1,retirados=[]);_esc_pro_draft_vagas(real,ps0);st.rerun()
+        real.update(dados=list(atual or base),fp=fp,rev=real["rev"]+1,retirados=[],base_fp=_esc_il_fingerprint(base));_esc_pro_draft_vagas(real,ps0);st.rerun()
     # Mantém nomes ausentes somente no relatório de saídas, nunca na máquina.
     _,saidas_ref=_esc_pro_retirar_indisponiveis(fonte,ps)
     retirados={(a["maquina"],a["pessoa"]):a for a in saidas_ref+d.get("retirados",[]) if ps.get(a["pessoa"],{}).get("status")!="T"}
@@ -9176,9 +9319,9 @@ def _esc_layout(config,turno):
     # Resultado calculado automaticamente a cada alteração relevante; nenhuma escrita no Turso.
     # Um turno sem layout salvo continua exigindo montagem inicial manual.
     dia_seguinte=_esc_hoje()+timedelta(days=1)
-    propostas=_esc_pro_sugerir_vagas(d["dados"],fonte,antes,ps,sk,limite,incertos) if fonte else []
+    propostas=_esc_pro_sugerir_vagas(d["dados"],base or fonte,antes,ps,sk,limite,incertos) if fonte and dia!=hoje else []
     n_sug=sum(p["maquina"] in _esc_il_maquinas_set() for p in propostas)
-    if fonte:
+    if fonte and dia!=hoje:
         titulo="Sugestão automática de amanhã" if dia==dia_seguinte else "Sugestão automática da data"
         st.markdown(f"**{titulo} · {dia:%d/%m/%Y}**")
         avaliados=sum(any(_esc_pro_skill(sk,n,s)>=0 for s in _ESC_SETORES) for n,p in ps.items() if p["funcao"] in ("Operador CNC","Preparador"))
@@ -9199,6 +9342,7 @@ def _esc_layout(config,turno):
             st.warning("Há vagas, mas não há colaboradores compatíveis com as skills e os limites atuais para assumir as posições livres. Revise as pendências manualmente.")
         else:
             st.success("Não há máquinas vagas com necessidade de sugestão. Confira os postos auxiliares e a preparação.")
+    _esc_pro_consultar_colaborador(config,turno,dia,ps,d["dados"],sk,limite,incertos,simul)
     if not simul:
         _esc_pro_preencher_vagas(d,ps,antes,sk,limite,incertos,turno,dia,propostas)
         _esc_pro_editor(d,ps,sk,limite,incertos,turno,dia)
@@ -9219,12 +9363,20 @@ def _esc_layout(config,turno):
         st.caption("As tarefas de apoio compartilhadas com máquinas devem ser conferidas pelo líder.")
         if an["provis"]:st.dataframe(pd.DataFrame([{"Posição":p,"Colaborador":n,"Skill":"Não avaliado"} for p,n in an["provis"]]),hide_index=True,use_container_width=True)
     revisar=st.checkbox("Conferi a distribuição, as qualificações e as pendências.",key=f"esc_pro_confirm_{turno}_{dia}_{d['rev']}_{assinatura[:8]}")
-    bloqueio=bool(simul or an["erros"] or an["excessos"] or an["dupla"] or d["fp"]!=fp or not revisar)
+    bloqueio=bool(simul or an["erros"] or an["excessos"] or an["dupla"] or d["fp"]!=fp or not revisar or (dia==hoje and not d["dados"]))
+    if dia==hoje and not d["dados"]:st.caption("Cadastre pelo menos um responsável antes de salvar o layout de hoje.")
     a,b=st.columns(2)
-    if a.button(f"Salvar layout · {turno}º turno",type="primary",disabled=bloqueio,key=f"esc_pro_save_{turno}_{dia}"):
+    if a.button(f"Salvar HOJE e projetar AMANHÃ · {turno}º turno" if dia==hoje else f"Salvar layout · {turno}º turno",type="primary",disabled=bloqueio,key=f"esc_pro_save_{turno}_{dia}"):
         try:
             _esc_pro_salvar_layout(dia,turno,d["dados"],d["fp"],limite,incertos)
-            drafts.pop(chave,None);st.session_state["_esc_msg"]="Layout salvo neste turno.";st.rerun()
+            drafts.pop(chave,None)
+            if dia==hoje:
+                drafts.pop(f"{turno}:{amanha.isoformat()}",None)
+                st.session_state["esc_pro_abrir_amanha"]=turno
+                st.session_state[f"esc_pro_nova_projecao_{turno}"]=True
+                st.session_state["_esc_msg"]="Layout de hoje salvo. A projeção de amanhã foi gerada a partir dele; revise e confirme separadamente."
+            else:st.session_state["_esc_msg"]="Layout salvo neste turno."
+            st.rerun()
         except ValueError as e:st.error(str(e))
         except Exception:st.error("Não foi possível confirmar a gravação. Atualize e confira.")
     rows=[{"Data":dia.isoformat(),"Turno":turno,"Posicao":r["maquina"],"Nome":r["pessoa"],"Situacao":""} for r in d["dados"]] if not simul else []
@@ -9308,11 +9460,13 @@ def tela_plataforma_escalas():
     try:
         _esc_schema();_esc_pro_schema()
         config=_esc_config()
-        pedido=st.session_state.pop("esc_pro_abrir_amanha",None)
+        pedido_hoje=st.session_state.pop("esc_pro_abrir_hoje",None)
+        pedido_amanha=st.session_state.pop("esc_pro_abrir_amanha",None)
+        pedido=pedido_amanha if pedido_amanha in (1,2) else pedido_hoje
         if pedido in (1,2):
             st.session_state["esc_pro_turno"]=pedido
             st.session_state["esc_pro_secao"]="Layout de máquinas"
-            dia_proximo=_esc_hoje()+timedelta(days=1)
+            dia_proximo=_esc_hoje()+timedelta(days=1 if pedido_amanha in (1,2) else 0)
             st.session_state[f"esc_pro_dia_{pedido}"]=dia_proximo
             st.session_state.pop(f"esc_pro_sim_{pedido}_{dia_proximo}",None)
         turno=st.radio("Turno", [1,2],format_func=lambda t:_ESC_TURNOS[t],horizontal=True,key="esc_pro_turno")
