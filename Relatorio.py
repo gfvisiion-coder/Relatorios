@@ -8931,7 +8931,7 @@ def _esc_pro_visual(dados,base,antes,ps,skills,limite,incertos,filtrar="Todos"):
         ns=mapa[p]
         e=estado(p,ns[0]) if ns else "Sem cobertura"
         if p not in a["ok"] and ns:e="Indisponível"
-        return f'<div class="pro-machine" style="--state:{palette[e]}"><span class="pro-machine-code">{_esc_html(p)}</span><div>{"".join(nome(p,n) for n in ns) if ns else "<span class=pro-person style=--state:#f1bd75>Sem operador</span>"}</div></div>'
+        return f'<div class="pro-machine" style="--state:{palette[e]}"><span class="pro-machine-code">{_esc_html(p)}</span><div>{"".join(nome(p,n) for n in ns) if ns else "<span class=pro-person style=--state:#f1bd75>VAGA · preencher</span>"}</div></div>'
     cards=[]
     for b,t,pares in _esc_il_blocos():
         if filtrar!="Todos" and b[:3]!=filtrar:continue
@@ -8941,8 +8941,8 @@ def _esc_pro_visual(dados,base,antes,ps,skills,limite,incertos,filtrar="Todos"):
         linhas=f'<div class="pro-line-label">Linha {n1}</div><div></div><div class="pro-line-label">Linha {n2}</div>'
         linhas+="".join(cell(l)+'<div class="pro-aisle"></div>'+cell(r) for l,r in pares)
         pp="PREP:"+b
-        pps="".join(nome(pp,n,True) for n in mapa[pp]) or '<span class="pro-tag" style="--state:#f1bd75">Sem preparador</span>'
-        aux="".join(f'<div class="pro-aux"><b>{_esc_html(l)}</b><div>{"".join(nome(p,n,True) for n in mapa[p]) or "<span class=pro-tag style=--state:#f1bd75>Sem responsável</span>"}</div></div>' for p,l in _ESC_IL_POSTOS.get(b,()))
+        pps="".join(nome(pp,n,True) for n in mapa[pp]) or '<span class="pro-tag" style="--state:#f1bd75">VAGA · preparador</span>'
+        aux="".join(f'<div class="pro-aux"><b>{_esc_html(l)}</b><div>{"".join(nome(p,n,True) for n in mapa[p]) or "<span class=pro-tag style=--state:#f1bd75>VAGA · preencher</span>"}</div></div>' for p,l in _ESC_IL_POSTOS.get(b,()))
         ops=len({n for m in ms for n in mapa[m] if _esc_pro_elegivel(n,ps.get(n,{}),m,skills,incertos)})
         cards.append(f'<section class="pro-block" style="--sector:{setor}"><div class="pro-blockhead"><div><h3>{_esc_html(t)}</h3><small>{cob}/{len(ms)} máquinas · {ops} operadores</small></div><span class="pro-percent">{pct}%</span></div><div class="pro-meter"><i style="width:{pct}%"></i></div><div class="pro-prep"><b>PREPARAÇÃO</b><div>{pps}</div></div><div class="pro-lines">{linhas}</div>{aux}</section>')
     legend="".join(f'<span class="pro-pill" style="--tone:{c}">{k}</span>' for k,c in palette.items())
@@ -9003,6 +9003,131 @@ def _esc_pro_editor(draft,ps,sk,limite,incertos,turno,dia):
             dados=[{"maquina":r["Posição"],"pessoa":r["Colaborador"]} for r in e.to_dict("records") if not r["Remover"]]
             _esc_pro_draft_update(draft,dados)
 
+# Distribuição manual: ausências abrem vagas, nunca escolhem automaticamente outro responsável.
+def _esc_pro_retirar_indisponiveis(dados,ps):
+    mantidos=[];retirados=[]
+    for a in dados:
+        n=a["pessoa"]
+        if ps.get(n,{}).get("status")=="T":
+            mantidos.append(dict(a))
+        else:
+            retirados.append(dict(a))
+    return mantidos,retirados
+
+def _esc_pro_draft_vagas(draft,ps):
+    dados,retirados=_esc_pro_retirar_indisponiveis(draft["dados"],ps)
+    if retirados:
+        old={(r["maquina"],r["pessoa"]):r for r in draft.get("retirados",[])}
+        old.update({(r["maquina"],r["pessoa"]):r for r in retirados})
+        draft.update(dados=dados,retirados=list(old.values()),rev=draft.get("rev",0)+1)
+    return draft
+
+def _esc_pro_candidatos_vagas(dados,ps,antes,skills,limite,incertos,slots):
+    if not slots:return []
+    maq=_esc_il_maquinas_set();pos=_esc_il_posicoes()
+    por_pessoa={}
+    for a in dados:por_pessoa.setdefault(a["pessoa"],set()).add(a["maquina"])
+    ret=_esc_il_retorna(antes,ps)
+    def valido(n,p):
+        if not all(_esc_pro_elegivel(n,p,m,skills,incertos) for m in slots):return False
+        novas=set(slots);atuais=por_pessoa.get(n,set())
+        if novas&maq and len((novas|atuais)&maq)>_esc_pro_cap(skills,n,limite):return False
+        if len({m for m in novas|atuais if m.startswith("PREP:")})>1:return False
+        return True
+    def prioridade(n):
+        setores={_esc_pro_setor(m) for m in slots if _esc_pro_setor(m)}
+        atuais=por_pessoa.get(n,set())
+        nivel=min((_esc_pro_skill(skills,n,s) for s in setores),default=2)
+        return (-nivel,n not in ret,not any(pos.get(m)==pos.get(slots[0]) for m in atuais),len(atuais&maq),n)
+    return sorted((n for n,p in ps.items() if valido(n,p)),key=prioridade)
+
+def _esc_pro_sugerir_vagas(dados,base,antes,ps,skills,limite,incertos):
+    """Calcula apenas complementos para as vagas; nunca remaneja quem já está alocado."""
+    mapa=_esc_il_mapa(dados);orig=_esc_il_mapa(base);pos=_esc_il_posicoes();maq=_esc_il_maquinas_set()
+    ret=_esc_il_retorna(antes,ps)
+    op=sorted(n for n,p in ps.items() if p["status"]=="T" and p["funcao"]=="Operador CNC")
+    usados={n:{a["maquina"] for a in dados if a["pessoa"]==n} for n in ps}
+    carga={n:len(usados[n]&maq) for n in op}
+    caps={n:max(0,_esc_pro_cap(skills,n,limite)-carga[n]) for n in op}
+    vagas=[p for p in pos if p in maq and not mapa[p]]
+    # Prefere manter um antigo agrupamento de vagas junto, mas sem sacrificar cobertura.
+    grupos={}
+    for m in vagas:grupos.setdefault((pos[m],orig[m][0] if orig[m] else m),[]).append(m)
+    livres=dict(caps);fav={}
+    def nivel(n,m):return _esc_pro_skill(skills,n,_esc_pro_setor(m))
+    def perto(n,m):return any(pos.get(p)==pos[m] for p in usados[n])
+    for ms in sorted(grupos.values(),key=lambda ms:(sum(livres[n]>0 and _esc_pro_elegivel(n,ps[n],ms[0],skills,incertos) for n in op),-len(ms))):
+        restantes=list(ms)
+        while restantes:
+            m=restantes[0]
+            cand=[n for n in op if livres[n]>0 and _esc_pro_elegivel(n,ps[n],m,skills,incertos)]
+            if not cand:break
+            n=min(cand,key=lambda n:(-nivel(n,m),n not in ret,livres[n]<len(restantes),not perto(n,m),caps[n]-livres[n]+carga[n],n))
+            qtd=min(livres[n],len(restantes))
+            for mm in restantes[:qtd]:fav[mm]=n
+            livres[n]-=qtd;restantes=restantes[qtd:]
+    def custo(n,m):
+        if not _esc_pro_elegivel(n,ps[n],m,skills,incertos):return None
+        return {3:0,2:80,-1:500}[nivel(n,m)]+(0 if n in ret else 16)+(0 if fav.get(m)==n else 12)+(0 if perto(n,m) else 5)+carga[n]
+    sol=_esc_pro_fluxo(vagas,op,caps,custo)
+    out=[{"maquina":m,"pessoa":n} for m,n in sol.items()]
+    for n in sol.values():carga[n]+=1
+    prep=[p for p in pos if p.startswith("PREP:") and not mapa[p]]
+    pp=sorted(n for n,p in ps.items() if p["status"]=="T" and p["funcao"]=="Preparador" and not any(m.startswith("PREP:") for m in usados[n]))
+    def cp(n,m):
+        if not _esc_pro_elegivel(n,ps[n],m,skills,incertos):return None
+        return {3:0,2:80,-1:500}[nivel(n,m)]+(0 if n in ret else 16)
+    solp=_esc_pro_fluxo(prep,pp,{n:1 for n in pp},cp)
+    out.extend({"maquina":p,"pessoa":n} for p,n in solp.items())
+    postos=[p for p in pos if p.startswith("POSTO:") and not mapa[p]]
+    auxop=[n for n in op if not any(m.startswith("POSTO:") for m in usados[n])]
+    aux=_esc_pro_fluxo(postos,auxop,{n:1 for n in auxop},lambda n,p:100*carga[n]+(0 if n in ret else 16))
+    out.extend({"maquina":p,"pessoa":n} for p,n in aux.items())
+    return sorted(out,key=lambda a:(list(pos).index(a["maquina"]),a["pessoa"]))
+
+def _esc_pro_preencher_vagas(draft,ps,antes,skills,limite,incertos,turno,dia):
+    mapa=_esc_il_mapa(draft["dados"]);pos=_esc_il_posicoes()
+    vagas=[p for p in pos if not mapa[p]]
+    if not vagas:
+        st.success("Todas as posições têm um responsável indicado. Confira as skills e os limites antes de salvar.")
+        return
+    with st.expander(f"Preencher vagas manualmente · {len(vagas)} posições",expanded=True):
+        st.caption("Selecione as posições vazias e o colaborador. Nenhum nome é atribuído sem a decisão do técnico.")
+        blocos=[b for b,t,_ in _esc_il_blocos() if any(pos[m]==b for m in vagas)]
+        k=f"esc_manual_vagas_{turno}_{dia}_{draft.get('rev',0)}"
+        bloco=st.selectbox("Bloco com vagas",blocos,format_func=lambda b:next(t for bb,t,_ in _esc_il_blocos() if bb==b),key=k+"_b")
+        locais=[m for m in vagas if pos[m]==bloco]
+        tipos=[t for t in ["Máquinas","Preparação","Apoio"] if any(
+            (m.startswith(("AFC ","RTF ")) if t=="Máquinas" else m.startswith("PREP:") if t=="Preparação" else m.startswith("POSTO:")) for m in locais)]
+        tipo=st.radio("Tipo de vaga",tipos,horizontal=True,key=k+"_"+bloco+"_tipo")
+        opcoes=[m for m in locais if (m.startswith(("AFC ","RTF ")) if tipo=="Máquinas" else m.startswith("PREP:") if tipo=="Preparação" else m.startswith("POSTO:"))]
+        # As posições ficam inicialmente sem seleção, assim o técnico escolhe o grupo.
+        kk=k+"_"+bloco+"_"+tipo
+        selec=st.multiselect("Selecione as vagas que quer preencher",opcoes,format_func=_esc_pro_pos_label,key=kk+"_pos")
+        candidatos=_esc_pro_candidatos_vagas(draft["dados"],ps,antes,skills,limite,incertos,selec)
+        escolhido=None
+        if selec:
+            if not candidatos:
+                st.warning("Nenhum colaborador disponível com skill e capacidade suficientes para todas as vagas selecionadas. Tente um grupo menor.")
+            else:
+                maq=_esc_il_maquinas_set()
+                def label(n):
+                    ocupadas=len({r["maquina"] for r in draft["dados"] if r["pessoa"]==n and r["maquina"] in maq})
+                    setor=_esc_pro_setor(selec[0])
+                    habilidade=_ESC_NIVEIS[_esc_pro_skill(skills,n,setor)] if setor else ps[n]["funcao"]
+                    capacidade=f" · {ocupadas}/{_esc_pro_cap(skills,n,limite)} máquinas" if ps[n]["funcao"]=="Operador CNC" else ""
+                    return f"{n} · {ps[n]['equipe']} · {habilidade}{capacidade}"
+                # A lista sugere a ordem, mas exige selecionar explicitamente um nome.
+                escolhido=st.selectbox("Quem assume as vagas?",[""]+candidatos,format_func=lambda n:label(n) if n else "Selecione o colaborador",key=kk+"_pessoa")
+        if st.button("Confirmar responsável nas vagas",type="primary",disabled=not (selec and escolhido),key=kk+"_apply"):
+            atual=_esc_il_mapa(draft["dados"])
+            cand_atual=_esc_pro_candidatos_vagas(draft["dados"],ps,antes,skills,limite,incertos,selec)
+            if escolhido not in cand_atual or any(atual[m] for m in selec):
+                st.error("As vagas ou a disponibilidade mudaram. Confira antes de aplicar.")
+            else:
+                _esc_pro_draft_update(draft,draft["dados"]+[{"maquina":m,"pessoa":escolhido} for m in selec])
+
+
 def _esc_layout(config,turno):
     st.subheader("Planejamento de layout")
     st.caption(f"{_ESC_TURNOS[turno]} • Layout, histórico e distribuição exclusivos deste turno.")
@@ -9025,46 +9150,59 @@ def _esc_layout(config,turno):
     sk=_esc_pro_skills()
     with st.expander("Simular faltas para testar cenários (não altera a escala)"):
         simul=st.multiselect("Quem estaria ausente?",sorted(n for n,p in ps0.items() if p["status"]=="T"),key=f"esc_pro_sim_{turno}_{dia}")
-        st.caption("Para gravar o cenário, registre as ausências reais na aba Ausências e retire a simulação.")
+        st.caption("As posições serão liberadas somente na visualização de simulação. Para editar o layout real, registre a ausência na aba Ausências e retire a simulação.")
     ps={n:dict(p,status="X") if n in simul else p for n,p in ps0.items()}
-    # Cada turno/data mantém um rascunho separado; nenhum rascunho é enviado ao banco implicitamente.
-    drafts=st.session_state.setdefault("esc_pro_drafts",{})
+    # Rascunho real por data/turno. Simulação usa somente uma cópia descartável.
+    drafts=st.session_state.setdefault("esc_pro_drafts_vagas",{})
     chave=f"{turno}:{dia.isoformat()}"
     fp=_esc_il_fingerprint(atual)
     fonte=atual or base
-    assinatura=hashlib.sha256(json.dumps([sorted((n,p["status"],p["funcao"],p["equipe"]) for n,p in ps.items()),{n:sk.get(n,{}) for n in ps},limite,incertos,_esc_il_fingerprint(base),fp],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    assinatura=hashlib.sha256(json.dumps([sorted((n,p["status"],p["funcao"],p["equipe"]) for n,p in ps0.items()),{n:sk.get(n,{}) for n in ps0},limite,incertos,_esc_il_fingerprint(base),fp],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     if chave not in drafts:
-        # O primeiro layout de qualquer turno precisa de uma referência manual.
-        dados=list(atual) if atual else _esc_pro_sugerir(base,antes,ps,sk,limite,incertos) if base else []
-        drafts[chave]={"dados":dados,"fp":fp,"assinatura":assinatura,"rev":0}
+        drafts[chave]={"dados":list(fonte),"fp":fp,"rev":0,"retirados":[]}
         if len(drafts)>12:
             for k in list(drafts):
                 if k!=chave:drafts.pop(k);break
-    d=drafts[chave]
-    if not fonte:st.info(f"Nenhum layout anterior do {turno}º turno. Monte a primeira distribuição manualmente abaixo e salve. Depois o aplicativo sugerirá cenários usando somente o histórico deste turno.")
-    elif base:st.caption(f"Referência: {ref:%d/%m/%Y} · {turno}º turno. Nenhuma posição foi copiada de outro turno.")
-    if atual:st.caption("Já há um layout salvo para esta data. A sugestão parte dele para preservar os ajustes do turno.")
-    if d["fp"]!=fp:st.warning("O layout salvo foi alterado por outro acesso. Recarregue o layout ou gere nova sugestão.")
-    elif d["assinatura"]!=assinatura:st.warning("Escala, skills, referência ou parâmetros mudaram. Clique em recalcular para atualizar o cenário.")
-    x,y,z=st.columns(3)
-    if x.button("Sugerir melhor cenário",type="primary",disabled=not bool(fonte),key=f"esc_pro_sug_{turno}_{dia}",use_container_width=True):
-        d.update(dados=_esc_pro_sugerir(fonte,antes,ps,sk,limite,incertos),fp=fp,assinatura=assinatura,rev=d["rev"]+1);st.rerun()
-    if y.button("Recalcular mantendo ajustes",disabled=not bool(d["dados"]) or not bool(fonte),key=f"esc_pro_recalc_{turno}_{dia}",use_container_width=True):
-        d.update(dados=_esc_pro_sugerir(d["dados"],antes,ps,sk,limite,incertos),fp=fp,assinatura=assinatura,rev=d["rev"]+1);st.rerun()
-    if z.button("Recarregar layout salvo",key=f"esc_pro_reset_{turno}_{dia}",use_container_width=True):
-        d.update(dados=list(atual),fp=fp,assinatura=assinatura,rev=d["rev"]+1);st.rerun()
+    real=_esc_pro_draft_vagas(drafts[chave],ps0)
+    d=dict(real,dados=list(real["dados"]),retirados=list(real["retirados"])) if simul else real
+    if simul:_esc_pro_draft_vagas(d,ps)
+    if not fonte:st.info(f"Nenhum layout anterior do {turno}º turno. Monte a primeira distribuição manualmente e salve.")
+    elif base:st.caption(f"Referência: {ref:%d/%m/%Y} · {turno}º turno. As posições dos disponíveis são mantidas; as dos ausentes ficam vagas.")
+    if atual:st.caption("Já existe layout salvo nesta data. As ausências registradas liberam as posições do rascunho, sem alterar o histórico.")
+    if d["fp"]!=fp:st.warning("O layout salvo foi alterado por outro acesso. Recarregue antes de gravar.")
+    st.caption("Folgas, férias, faltas e atestados são aplicados automaticamente. O técnico preenche as vagas e confirma a gravação.")
+    if st.button("Recarregar layout salvo / referência",disabled=bool(simul),key=f"esc_pro_reset_vagas_{turno}_{dia}"):
+        real.update(dados=list(fonte),fp=fp,rev=real["rev"]+1,retirados=[]);_esc_pro_draft_vagas(real,ps0);st.rerun()
+    # Mantém nomes ausentes somente no relatório de saídas, nunca na máquina.
+    _,saidas_ref=_esc_pro_retirar_indisponiveis(fonte,ps)
+    retirados={(a["maquina"],a["pessoa"]):a for a in saidas_ref+d.get("retirados",[]) if ps.get(a["pessoa"],{}).get("status")!="T"}
+    mapa_vagas=_esc_il_mapa(d["dados"])
+    vagas_geradas={m for m,n in retirados if not mapa_vagas.get(m)}
+    if retirados:
+        st.warning(f"{len({n for m,n in retirados})} colaborador(es) indisponível(is) retirado(s) da distribuição · {len(vagas_geradas & _esc_il_maquinas_set())} máquinas aguardando o técnico.")
+        with st.expander("Ver ausentes e posições liberadas"):
+            st.dataframe(pd.DataFrame([{"Colaborador":n,"Motivo":_ESC_STATUS.get(ps.get(n,{}).get("status","?"),"Fora do cadastro"),"Posição":_esc_pro_pos_label(m),"Cobertura":"Aguardando técnico" if not mapa_vagas.get(m) else "Já tem responsável"} for m,n in sorted(retirados)]),hide_index=True,use_container_width=True)
     an=_esc_pro_analise(d["dados"],ps,sk,limite,incertos)
     ret=_esc_il_retorna(antes,ps)
     saem=[n for n,p in antes.items() if p["status"]=="T" and ps.get(n,{}).get("status")!="T"]
-    _esc_pro_kpis([("Disponíveis",sum(p["status"]=="T" for p in ps.values()),"#56d5b1"),("Máquinas cobertas",f'{an["cobertas"]}/{len(_esc_maquinas())}',"#8ebdff"),("Sem cobertura",len(an["sem"]),"#f1bd75"),("Pessoas alocadas",len(an["vinculados"]),"#c4a5f5")])
+    _esc_pro_kpis([("Disponíveis",sum(p["status"]=="T" for p in ps.values()),"#56d5b1"),("Máquinas cobertas",f'{an["cobertas"]}/{len(_esc_maquinas())}',"#8ebdff"),("Máquinas aguardando cobertura",len(an["sem"]),"#f1bd75"),("Pessoas alocadas",len(an["vinculados"]),"#c4a5f5")])
     st.markdown(f'<div class="pro-context"><span><b>{len(ret)}</b> retornos</span><span><b>{len(saem)}</b> novas ausências</span><span><b>{len(an["provis"])}</b> vínculos com skill pendente</span><span><b>{sum(p.startswith("PREP:") and p in an["ok"] for p in _esc_il_posicoes())}/4</b> blocos com preparador</span></div>',unsafe_allow_html=True)
-    if simul:st.warning("Modo simulação: alterações de presença não serão salvas automaticamente.")
+    if simul:st.warning("Simulação: nenhuma alteração será aplicada ao rascunho real. Retire a simulação para editar e salvar.")
     if an["provis"]:st.warning("Há responsabilidades provisórias sem avaliação de skill. Valide a habilitação antes de aplicar o layout.")
     if an["erros"]:st.error("Vínculos incompatíveis: "+"; ".join(an["erros"][:4]))
     if an["excessos"]:st.error("Limite excedido: "+"; ".join(f"{n} ({q}/{cap})" for n,q,cap in an["excessos"][:5]))
     if an["dupla"]:st.error("Preparador em mais de um bloco: "+", ".join(an["dupla"]))
     setor=st.radio("Exibir setores",["Todos","AFC","RTF"],format_func=lambda s:_ESC_SETORES.get(s,s),horizontal=True,key=f"esc_pro_visual_filtro_{turno}")
-    _esc_pro_editor(d,ps,sk,limite,incertos,turno,dia)
+    with st.expander("Sugestão de cobertura • somente consulta"):
+        if st.checkbox("Mostrar sugestões para as vagas",key=f"esc_pro_vagas_sug_{turno}_{dia}"):
+            propostas=_esc_pro_sugerir_vagas(d["dados"],fonte or d["dados"],antes,ps,sk,limite,incertos)
+            if propostas:
+                st.caption("Apenas recomendações. Os nomes não entram no layout até o técnico preencher as vagas manualmente.")
+                st.dataframe(pd.DataFrame([{"Posição":_esc_pro_pos_label(a["maquina"]),"Sugestão":a["pessoa"],"Skill":_ESC_NIVEIS[_esc_pro_skill(sk,a["pessoa"],_esc_pro_setor(a["maquina"]))] if _esc_pro_setor(a["maquina"]) else "Apoio"} for a in propostas]),hide_index=True,use_container_width=True)
+            else:st.info("Não há vagas preenchíveis com a disponibilidade e os limites atuais.")
+    if not simul:
+        _esc_pro_preencher_vagas(d,ps,antes,sk,limite,incertos,turno,dia)
+        _esc_pro_editor(d,ps,sk,limite,incertos,turno,dia)
     _esc_pro_visual(d["dados"],fonte,antes,ps,sk,limite,incertos,setor)
     with st.expander("Comparação, carga e pendências"):
         bb=_esc_pro_analise(fonte,ps,sk,limite,incertos)
@@ -9090,7 +9228,7 @@ def _esc_layout(config,turno):
             drafts.pop(chave,None);st.session_state["_esc_msg"]="Layout salvo neste turno.";st.rerun()
         except ValueError as e:st.error(str(e))
         except Exception:st.error("Não foi possível confirmar a gravação. Atualize e confira.")
-    rows=[{"Data":dia.isoformat(),"Turno":turno,"Posicao":r["maquina"],"Nome":r["pessoa"],"Situacao":""} for r in d["dados"]]
+    rows=[{"Data":dia.isoformat(),"Turno":turno,"Posicao":r["maquina"],"Nome":r["pessoa"],"Situacao":""} for r in d["dados"]] if not simul else []
     if rows:b.download_button("Baixar distribuição CSV",_esc_rel_csv(rows),file_name=f"layout_{dia}_T{turno}.csv",mime="text/csv",key=f"esc_pro_down_{turno}_{dia}")
 
 
