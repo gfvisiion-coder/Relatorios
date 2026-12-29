@@ -7630,13 +7630,14 @@ def tela_centerless():
 def _selecionar_sistema(nome):
     # O ambiente de teste tem autorização própria e nunca herda o perfil da produção.
     st.session_state.pop("_teste_autorizado", None)
+    st.session_state.pop("_esc_autorizado", None)
     st.session_state["sistema_selecionado"] = nome
     st.session_state["logout_realizado"] = False
 
-    if nome == "teste":
+    if nome in ("teste", "escalas"):
         for campo in ("operador", "turno", "setor_usuario", "perfil"):
             st.session_state[campo] = ""
-        mudar_tela("teste_login")
+        mudar_tela("teste_login" if nome == "teste" else "escalas_login")
     elif nome == "afiacao":
         mudar_tela("login", forcar_rerun=True)
     else:
@@ -7668,13 +7669,13 @@ def tela_portal():
                 color:#8B8B98;
                 font-size:13px;
                 margin-top:9px;
-            ">Selecione Afiação, Usinagem ou a Plataforma de Teste.</div>
+            ">Selecione o sistema que deseja acessar.</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    c_afc, c_usi, c_teste = st.columns(3, gap="large")
+    c_afc, c_usi, c_teste, c_escala = st.columns(4, gap="medium")
 
     with c_afc:
         st.markdown(
@@ -7781,6 +7782,25 @@ def tela_portal():
         )
 
 
+    with c_escala:
+        st.markdown(
+            """
+            <div style="min-height:220px;padding:28px;border-radius:20px;border:1px solid #29443C;
+                background:radial-gradient(circle at 90% 10%,rgba(74,222,128,.17),transparent 34%),
+                linear-gradient(145deg,#101B19,#0B1010);">
+                <div style="font-size:30px;color:#6EE7B7;">▤</div>
+                <div style="font-size:25px;font-weight:950;color:#F4F4F5;margin-top:14px;">ESCALAS DIGITAIS</div>
+                <div style="font-size:12px;color:#A1A1AA;margin-top:8px;line-height:1.6;">
+                    Seis equipes, calendário de trabalho, folgas e trocas de turno.
+                </div>
+                <div style="margin-top:22px;color:#6EE7B7;font-size:11px;font-weight:900;">ACESSO EXCLUSIVO</div>
+            </div>
+            """, unsafe_allow_html=True,
+        )
+        st.button("ENTRAR NAS ESCALAS", key="portal_entrar_escalas",
+                  use_container_width=True, on_click=_selecionar_sistema, args=("escalas",))
+
+
 # =============================================================
 # PLATAFORMA DE TESTE · ACESSO E ÁREA ISOLADA
 # =============================================================
@@ -7875,6 +7895,878 @@ def tela_plataforma_teste():
     components.html(_TESTE_MODELO_630XS_HTML, height=860, scrolling=True)
     # Modelo ilustrativo: futuras funcionalidades devem continuar isoladas.
     # Não ler/gravar tabelas de produção nem chamar o pulso de fechamento.
+
+
+# =============================================================
+# PLATAFORMA DE ESCALAS · ambiente independente e acesso restrito
+# =============================================================
+from datetime import date as _esc_date
+import calendar as _esc_calendar
+import csv as _esc_csv
+import io as _esc_io
+
+_ESC_IDS = tuple(range(1, 13))
+_ESC_COD = {e: f"{(e-1)//6+1}{'ABCDEF'[(e-1)%6]}" for e in _ESC_IDS}
+_ESC_ID = {v:k for k,v in _ESC_COD.items()}
+_ESC_TURNOS = {1:"1º turno · 06:30–14:30",2:"2º turno · 14:30–22:30",3:"3º turno · 22:30–06:30"}
+_ESC_STATUS = {"T":"Trabalho","F":"Folga","V":"Férias","A":"Atestado","X":"Falta","?":"Não definido"}
+_ESC_CORES = {"T":"#57DDB2","F":"#FBBF60","V":"#7CB9FF","A":"#C5A4FF","X":"#FF8B92","?":"#9CA3AF"}
+_ESC_FUNCOES = ("Operador CNC","Preparador","Líder","Técnico","Não definida")
+_ESC_EQ = "__EQUIPE__"
+# V2 mantém as antigas tabelas de teste intactas: novo modelo com 12 grupos.
+_ESC_CFG = "afiacao_escala_config_v2"
+_ESC_EX = "afiacao_escala_excecao_v2"
+_ESC_ALOC = "afiacao_escala_alocacao_v2"
+_ESC_REF = _esc_date(2026,12,13)
+_ESC_CICLOS = {
+    "A":"FTTTTTFFTTTTFTFTTTFTTFTTFTTTFFTTTTTFTFTTTT",
+    "B":"FTFTTTTFTTTTTFFTTTTFTFTTTFTTFTTFTTTFFTTTTT",
+    "C":"FFTTTTTFTFTTTTFTTTTTFFTTTTFTFTTTFTTFTTFTTT",
+    "D":"FTTFTTTFFTTTTTFTFTTTTFTTTTTFFTTTTFTFTTTFTT",
+    "E":"FTTTFTTFTTFTTTFFTTTTTFTFTTTTFTTTTTFFTTTTFT",
+    "F":"FTTTTFTFTTTFTTFTTFTTTFFTTTTTFTFTTTTFTTTTTF",
+}
+
+def _esc_schema():
+    if not _esc_autorizado(): raise PermissionError("Acesso não autorizado.")
+    cache = _runtime_db_cache()
+    with cache["lock"]:
+        trava = cache.setdefault("escala_schema_lock_v2", threading.RLock())
+    with trava:
+        if cache.get("escala_schema_ok_v2"): return
+        _v2_transacao([
+            (f"""CREATE TABLE IF NOT EXISTS {_ESC_CFG} (
+                equipe INTEGER NOT NULL CHECK(equipe BETWEEN 1 AND 12),
+                inicio TEXT NOT NULL,nome TEXT NOT NULL,turno INTEGER NOT NULL CHECK(turno BETWEEN 1 AND 2),
+                ciclo TEXT NOT NULL,referencia TEXT NOT NULL,integrantes TEXT NOT NULL,atualizado TEXT NOT NULL,
+                PRIMARY KEY(equipe,inicio))""",[]),
+            (f"""CREATE TABLE IF NOT EXISTS {_ESC_EX} (
+                dia TEXT NOT NULL,equipe INTEGER NOT NULL CHECK(equipe BETWEEN 1 AND 12),
+                pessoa TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('T','F','V','A','X')),
+                atualizado TEXT NOT NULL,PRIMARY KEY(dia,equipe,pessoa))""",[]),
+            (f"""CREATE TABLE IF NOT EXISTS {_ESC_ALOC} (
+                dia TEXT NOT NULL,turno INTEGER NOT NULL CHECK(turno BETWEEN 1 AND 2),
+                maquina TEXT NOT NULL,pessoa TEXT NOT NULL,atualizado TEXT NOT NULL,
+                PRIMARY KEY(dia,turno,maquina,pessoa))""",[]),
+            (f"CREATE INDEX IF NOT EXISTS idx_afiacao_escala_aloc_pessoa_v2 ON {_ESC_ALOC}(dia,turno,pessoa)",[]),
+        ])
+        cache["escala_schema_ok_v2"] = True
+
+@st.cache_data(ttl=60,max_entries=2,show_spinner=False)
+def _esc_config_cache():
+    return _v2_select(f"SELECT equipe,inicio,nome,turno,ciclo,referencia,integrantes,atualizado FROM {_ESC_CFG} ORDER BY equipe,inicio").to_dict("records")
+
+@st.cache_data(ttl=60,max_entries=18,show_spinner=False)
+def _esc_ex_cache(inicio,fim):
+    return _v2_select(f"SELECT dia,equipe,pessoa,status FROM {_ESC_EX} WHERE dia BETWEEN ? AND ? ORDER BY dia,equipe,pessoa",[inicio,fim]).to_dict("records")
+
+@st.cache_data(ttl=60,max_entries=24,show_spinner=False)
+def _esc_aloc_cache(dia,turno):
+    return _v2_select(f"SELECT maquina,pessoa FROM {_ESC_ALOC} WHERE dia=? AND turno=? ORDER BY maquina,pessoa",[dia,turno]).to_dict("records")
+
+def _esc_invalidar():
+    _esc_config_cache.clear()
+    _esc_ex_cache.clear()
+    _esc_aloc_cache.clear()
+
+def _esc_base(eq):
+    cod=_ESC_COD[eq]
+    return {"equipe":eq,"inicio":_ESC_REF,"nome":cod,"turno":int(cod[0]),"ciclo":_ESC_CICLOS[cod[1]],
+            "referencia":_ESC_REF,"integrantes":[],"detalhes":{},"atualizado":"BASE"}
+
+def _esc_config():
+    if not _esc_autorizado(): raise PermissionError("Acesso não autorizado.")
+    dados={e:[_esc_base(e)] for e in _ESC_IDS}
+    for row in _esc_config_cache():
+        r=dict(row); eq=int(r["equipe"])
+        r["inicio"]=_esc_date.fromisoformat(r["inicio"]);r["referencia"]=_esc_date.fromisoformat(r["referencia"])
+        integrantes=json.loads(r["integrantes"])
+        r["detalhes"]={p["nome"]:p for p in integrantes}
+        r["integrantes"]=list(r["detalhes"])
+        if r["inicio"]==_ESC_REF: dados[eq]=[]
+        dados[eq].append(r)
+    return dados
+
+def _esc_versao(config,equipe,dia):
+    return next((r for r in reversed(config.get(equipe,[])) if r["inicio"]<=dia),None)
+
+def _esc_dia(config,excecoes,eq,dia):
+    v=_esc_versao(config,eq,dia)
+    ciclo=v["ciclo"] if v else ""
+    base=ciclo[(dia-v["referencia"]).days%len(ciclo)] if ciclo else "?"
+    chave=(dia.isoformat(),eq,_ESC_EQ)
+    s=excecoes.get(chave,base) if v else "?"
+    ps=[]
+    for nome in v["integrantes"] if v else []:
+        p=dict(v["detalhes"].get(nome,{"nome":nome,"funcao":"Não definida","matricula":"","usuario":""}))
+        p.update(status=excecoes.get((dia.isoformat(),eq,nome),s),excecao=(dia.isoformat(),eq,nome) in excecoes,equipe=_ESC_COD[eq],turno=int(_ESC_COD[eq][0]))
+        ps.append(p)
+    ps.sort(key=lambda p: ({"Líder":0,"Técnico":1,"Preparador":2,"Operador CNC":3}.get(p["funcao"],4),p["nome"]))
+    return {"id":eq,"nome":v["nome"] if v else _ESC_COD[eq],"turno":int(_ESC_COD[eq][0]),"status":s,
+            "base":base,"excecao":bool(v and chave in excecoes),"configurado":v is not None,"membros":ps}
+
+def _esc_cadastro_pessoa(nome,funcao,matricula="",usuario=""):
+    nome=" ".join(str(nome).upper().split())
+    funcao=next((f for f in _ESC_FUNCOES if f.casefold()==str(funcao).strip().casefold()),None)
+    matricula=str(matricula).strip(); usuario=str(usuario).strip().upper()
+    if not nome or nome==_ESC_EQ or len(nome)>120 or funcao is None or len(matricula)>24 or len(usuario)>30:
+        raise ValueError("Confira nome, função, matrícula e usuário.")
+    return {"nome":nome,"funcao":funcao,"matricula":matricula,"usuario":usuario}
+
+def _esc_validar_pessoas(pessoas):
+    nomes=[p["nome"] for p in pessoas]
+    res=[p["matricula"] for p in pessoas if p["matricula"]]
+    users=[p["usuario"] for p in pessoas if p["usuario"]]
+    if len(nomes)!=len(set(nomes)) or len(res)!=len(set(res)) or len(users)!=len(set(users)):
+        raise ValueError("Há nomes, matrículas ou usuários duplicados no cadastro.")
+
+def _esc_ler_csv(carga):
+    if len(carga)>500000: raise ValueError("Arquivo muito grande.")
+    try: texto=carga.decode("utf-8-sig")
+    except UnicodeError: texto=carga.decode("cp1252")
+    reader=_esc_csv.DictReader(_esc_io.StringIO(texto),delimiter=";")
+    if not {"Equipe","Nome","Matricula","Usuario","Funcao","Turno"}.issubset(set(reader.fieldnames or [])):
+        raise ValueError("Use o CSV fornecido, com as seis colunas originais separadas por ponto e vírgula.")
+    grupos={e:[] for e in _ESC_IDS}
+    for r in reader:
+        cod=str(r["Equipe"]).strip().upper()
+        if cod not in _ESC_ID or str(r["Turno"]).strip()!=cod[0]:
+            raise ValueError("Equipe ou turno inválido no CSV.")
+        grupos[_ESC_ID[cod]].append(_esc_cadastro_pessoa(r["Nome"],r["Funcao"],r["Matricula"],r["Usuario"]))
+    todos=[p for ps in grupos.values() for p in ps]
+    if not todos or len(todos)>1800: raise ValueError("Nenhum cadastro válido ou arquivo acima do limite.")
+    _esc_validar_pessoas(todos)
+    if any(not ps for ps in grupos.values()):
+        raise ValueError("O arquivo deve conter as 12 equipes de 1A a 2F.")
+    return grupos
+
+def _esc_cmd_config(eq,inicio,nome,ciclo,referencia,pessoas):
+    return (f"""INSERT INTO {_ESC_CFG}(equipe,inicio,nome,turno,ciclo,referencia,integrantes,atualizado)
+        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(equipe,inicio) DO UPDATE SET
+        nome=excluded.nome,ciclo=excluded.ciclo,referencia=excluded.referencia,
+        integrantes=excluded.integrantes,atualizado=excluded.atualizado""",
+        [eq,inicio.isoformat(),nome.strip()[:60],int(_ESC_COD[eq][0]),ciclo,referencia.isoformat(),
+         json.dumps(pessoas,ensure_ascii=False),datetime.now(FUSO_BR).isoformat()])
+
+def _esc_salvar_config(eq,inicio,nome,ciclo,referencia,pessoas,config):
+    if not _esc_autorizado(): raise PermissionError("Acesso não autorizado.")
+    if eq not in _ESC_IDS or inicio<_ESC_REF or not nome.strip(): raise ValueError("Informe equipe e vigência válidas.")
+    outros=[p for e in _ESC_IDS if e!=eq for v in [_esc_versao(config,e,inicio)] if v for p in v["detalhes"].values()]
+    _esc_validar_pessoas(pessoas+outros)
+    sql,args=_esc_cmd_config(eq,inicio,nome,ciclo,referencia,pessoas)
+    turso_request(sql,args,want_rows=False)
+    _esc_invalidar()
+
+def _esc_importar(config,grupos,inicio):
+    if not _esc_autorizado(): raise PermissionError("Acesso não autorizado.")
+    if inicio<_ESC_REF: raise ValueError("Vigência anterior ao calendário.")
+    cmds=[]
+    for e in _ESC_IDS:
+        v=_esc_versao(config,e,inicio) or _esc_base(e)
+        cmds.append(_esc_cmd_config(e,inicio,v["nome"],v["ciclo"],v["referencia"],grupos[e]))
+    _v2_transacao(cmds)
+    _esc_invalidar()
+
+def _esc_layout_maquinas():
+    # Mesmas máquinas e ordem das filas do app original (não inventa posições físicas).
+    afc=[list(TODAS_AFC[:12]),list(TODAS_AFC[12:24]),list(TODAS_AFC[24:31]),list(TODAS_AFC[31:])]
+    rtf=[list(TODAS_RTF[:11]),list(TODAS_RTF[11:22]),list(TODAS_RTF[22:28]),list(TODAS_RTF[28:35]),list(TODAS_RTF[35:])]
+    return {"AFC":{f"Fila {i+1}":[f"AFC {m}" for m in row] for i,row in enumerate(afc)},
+            "RTF":{(f"Fila {i+1}" if i<4 else "Máquinas adicionais"):[f"RTF {m}" for m in row] for i,row in enumerate(rtf)}}
+
+def _esc_maquinas():
+    return [m for filas in _esc_layout_maquinas().values() for ml in filas.values() for m in ml]
+
+def _esc_alocacoes(dia,turno):
+    if not _esc_autorizado(): raise PermissionError("Acesso não autorizado.")
+    return _esc_aloc_cache(dia.isoformat(),turno)
+
+def _esc_pessoas_turno(config,ex,dia,turno):
+    return {p["nome"]:p for e in _ESC_IDS if int(_ESC_COD[e][0])==turno
+            for p in _esc_dia(config,ex,e,dia)["membros"]}
+
+def _esc_salvar_alocacao(config,dia,turno,pessoa,maquinas):
+    if not _esc_autorizado(): raise PermissionError("Acesso não autorizado.")
+    if turno not in (1,2) or not pessoa or not set(maquinas).issubset(set(_esc_maquinas())):
+        raise ValueError("Seleção inválida.")
+    # Verifica a escala no momento da escrita; removê-la é permitido mesmo se o nome saiu da escala.
+    if maquinas:
+        _esc_config_cache.clear();_esc_ex_cache.clear()
+        atual=_esc_config()
+        ps=_esc_pessoas_turno(atual,_esc_excecoes(dia,dia),dia,turno)
+        if ps.get(pessoa,{}).get("status")!="T": raise ValueError("O colaborador não está escalado para trabalhar nesta data/turno.")
+    agora=datetime.now(FUSO_BR).isoformat()
+    cmds=[(f"DELETE FROM {_ESC_ALOC} WHERE dia=? AND turno=? AND pessoa=?",[dia.isoformat(),turno,pessoa])]
+    cmds += [(f"INSERT INTO {_ESC_ALOC}(dia,turno,maquina,pessoa,atualizado) VALUES(?,?,?,?,?)",
+              [dia.isoformat(),turno,m,pessoa,agora]) for m in sorted(set(maquinas))]
+    _v2_transacao(cmds);_esc_aloc_cache.clear()
+
+def _esc_consolidar_aloc(ps,aloc):
+    mapa={m:[] for m in _esc_maquinas()}
+    invalidas=[]
+    for a in aloc:
+        if a["maquina"] not in mapa or ps.get(a["pessoa"],{}).get("status")!="T":
+            invalidas.append(a)
+        else: mapa[a["maquina"]].append(ps[a["pessoa"]])
+    vinculados={p["nome"] for lista in mapa.values() for p in lista}
+    return mapa,invalidas,vinculados
+
+
+def _esc_hoje():
+    # O terceiro turno após meia-noite pertence ao dia operacional anterior.
+    return (datetime.now(FUSO_BR) - timedelta(hours=6, minutes=30)).date()
+
+
+def _esc_codigo():
+    valor = os.getenv("PLATAFORMA_ESCALAS_CODIGO", "")
+    try:
+        valor = st.secrets.get("PLATAFORMA_ESCALAS_CODIGO", valor)
+    except Exception:
+        pass
+    return str(valor or "").strip()
+
+
+def _esc_validar_codigo(codigo):
+    esperado = _esc_codigo()
+    return bool(esperado) and hmac.compare_digest(
+        hashlib.sha256(str(codigo).strip().encode("utf-8")).digest(),
+        hashlib.sha256(esperado.encode("utf-8")).digest())
+
+
+def _esc_autorizado():
+    codigo = _esc_codigo()
+    token = st.session_state.get("_esc_autorizado", "")
+    return (st.session_state.get("sistema_selecionado") == "escalas"
+            and bool(codigo) and isinstance(token, str)
+            and hmac.compare_digest(token, hashlib.sha256(codigo.encode("utf-8")).hexdigest()))
+
+
+def _esc_sair():
+    for chave in list(st.session_state.keys()):
+        if str(chave).startswith(("_esc_", "esc_")):
+            st.session_state.pop(chave, None)
+    for campo in ("operador", "turno", "setor_usuario", "perfil"):
+        st.session_state[campo] = ""
+    st.session_state["sistema_selecionado"] = ""
+    st.session_state["logout_realizado"] = True
+    mudar_tela("portal")
+
+
+def tela_escalas_login():
+    if _esc_autorizado():
+        mudar_tela("plataforma_escalas", forcar_rerun=True)
+        return
+    st.button("← Sistemas", key="esc_login_voltar", on_click=_esc_sair)
+    st.markdown("""
+    <div class="login-hero">
+        <div style="font-size:46px;">▦</div>
+        <div class="login-title">ESCALAS DIGITAIS</div>
+        <p class="login-subtitle">Planejamento das equipes, turnos e folgas.</p>
+        <div class="login-pill">🔒 Acesso exclusivo</div>
+    </div>
+    """, unsafe_allow_html=True)
+    if not _esc_codigo():
+        st.warning("A plataforma precisa de um código próprio. Configure PLATAFORMA_ESCALAS_CODIGO nos Secrets do Streamlit (ou como variável de ambiente).")
+        return
+    espera = float(st.session_state.get("_esc_bloqueio", 0)) - time.monotonic()
+    if espera > 0:
+        st.warning("Muitas tentativas. Aguarde alguns segundos e tente novamente.")
+        st.button("Tentar novamente", key="esc_tentar_novamente")
+        return
+    with st.form("esc_form_login", clear_on_submit=True):
+        codigo = st.text_input("Código de acesso", type="password", key="esc_login_codigo", placeholder="Digite seu código exclusivo")
+        if st.form_submit_button("ACESSAR ESCALAS", type="primary", use_container_width=True):
+            if not _esc_validar_codigo(codigo):
+                n = int(st.session_state.get("_esc_tentativas", 0)) + 1
+                st.session_state["_esc_tentativas"] = n
+                if n >= 5:
+                    st.session_state["_esc_bloqueio"] = time.monotonic() + 30
+                    st.session_state["_esc_tentativas"] = 0
+                st.error("Código de acesso inválido.")
+                return
+            st.session_state["_esc_autorizado"] = hashlib.sha256(_esc_codigo().encode("utf-8")).hexdigest()
+            st.session_state["_esc_tentativas"] = 0
+            st.session_state["sistema_selecionado"] = "escalas"
+            for campo in ("operador", "turno", "setor_usuario", "perfil"):
+                st.session_state[campo] = ""
+            mudar_tela("plataforma_escalas", forcar_rerun=True)
+
+
+def _esc_mes(dia):
+    ini = dia.replace(day=1)
+    fim = dia.replace(day=_esc_calendar.monthrange(dia.year, dia.month)[1])
+    return ini, fim
+
+
+def _esc_excecoes(ini, fim):
+    if not _esc_autorizado():
+        raise PermissionError("Acesso não autorizado.")
+    return {(r["dia"], int(r["equipe"]), r["pessoa"]): r["status"]
+            for r in _esc_ex_cache(ini.isoformat(), fim.isoformat())}
+
+
+def _esc_ciclo(valor):
+    # TTTTTFF, T T T T T F F ou T,T,T,T,T,F,F.
+    ciclo = re.sub(r"[\s,;/|\-]+", "", str(valor).upper())
+    if not ciclo or len(ciclo) > 366 or any(x not in "TF" for x in ciclo):
+        raise ValueError("Informe uma sequência de 1 a 366 caracteres T (trabalho) ou F (folga). Ex.: TTTTTFF.")
+    return ciclo
+
+
+def _esc_salvar_excecao(config, eq, pessoa, ini, fim, status):
+    if not _esc_autorizado():
+        raise PermissionError("Acesso não autorizado.")
+    if eq not in _ESC_IDS or (fim - ini).days not in range(366):
+        raise ValueError("Selecione um intervalo válido de até 366 dias.")
+    if status == "padrao":
+        # A remoção específica não afeta outras pessoas nem outras equipes.
+        turso_request(f"DELETE FROM {_ESC_EX} WHERE dia BETWEEN ? AND ? AND equipe=? AND pessoa=?",
+                      [ini.isoformat(), fim.isoformat(), eq, pessoa], want_rows=False)
+    else:
+        if status not in (_ESC_STATUS.keys() - {"?"}) or (pessoa == _ESC_EQ and status not in ("T", "F")):
+            raise ValueError("Situação inválida.")
+        for n in range((fim - ini).days + 1):
+            dia = ini + timedelta(days=n)
+            vers = _esc_versao(config, eq, dia)
+            if not vers or (pessoa != _ESC_EQ and pessoa not in vers["integrantes"]):
+                raise ValueError(f"Equipe ou colaborador sem cadastro válido em {dia:%d/%m/%Y}. Ajuste o intervalo.")
+        # Uma instrução atômica: gera somente os dias de exceção escolhidos, nunca a escala recorrente.
+        turso_request(f"""WITH RECURSIVE dias(dia) AS (
+            SELECT ? UNION ALL SELECT date(dia,'+1 day') FROM dias WHERE dia < ?
+            ) INSERT INTO {_ESC_EX}(dia,equipe,pessoa,status,atualizado)
+            SELECT dia,?,?,?,? FROM dias WHERE 1
+            ON CONFLICT(dia,equipe,pessoa) DO UPDATE SET status=excluded.status,atualizado=excluded.atualizado""",
+            [ini.isoformat(), fim.isoformat(), eq, pessoa, status, datetime.now(FUSO_BR).isoformat()],
+            want_rows=False)
+    _esc_invalidar()
+
+
+def _esc_html(v):
+    return html.escape(str(v), quote=True)
+
+
+def _esc_badge(status):
+    cor = _ESC_CORES[status]
+    return f'<span class="esc-chip" style="color:{cor};border-color:{cor}55;background:{cor}12">{_ESC_STATUS[status]}</span>'
+
+
+def _esc_css():
+    st.markdown("""
+<style>
+.esc-head{padding:20px 24px;border:1px solid #2d3a49;border-radius:17px;background:linear-gradient(115deg,#151c2c,#111e25);margin:0 0 10px}
+.esc-head h2{font-size:25px;letter-spacing:-.6px;font-weight:850;color:#f1f5f9;margin:0 0 4px}
+.esc-head p{color:#a0aebb;font-size:13px;margin:0}
+.esc-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:10px 0 20px}
+.esc-kpi{background:#111822;border:1px solid #2b3745;border-radius:13px;padding:14px}
+.esc-kpi span{display:block;font-size:11px;color:#a9b4c3}.esc-kpi strong{display:block;font-size:29px;font-weight:800;line-height:1.4;font-variant-numeric:tabular-nums}
+.esc-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:10px 0}
+.esc-card{background:linear-gradient(150deg,#17212b,#101720);padding:16px;border:1px solid #2e3b49;border-left:3px solid var(--team);border-radius:14px;min-width:0}
+.esc-shift-number{font-size:26px;line-height:1.5;font-weight:800;color:#57DDB2}.esc-shift-number span{font-size:11px;color:#a9b4c3;font-weight:400}.esc-card-top{display:flex;gap:9px;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}.esc-card-name{font-size:16px;font-weight:750;color:#f1f5f9;overflow-wrap:anywhere}
+.esc-sub{font-size:11px;color:#a0aebb;margin:6px 0 13px}
+.esc-chip{font-weight:750;font-size:10px;padding:4px 8px;white-space:nowrap;border:1px solid;border-radius:20px;display:inline-block}
+.esc-persons{max-height:255px;overflow-y:auto;scrollbar-width:thin;padding-right:3px}.esc-person{display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid #273342;padding:7px 0;font-size:12px;color:#d7e0eb;overflow-wrap:anywhere}
+.esc-card-foot{display:flex;gap:9px;flex-wrap:wrap;margin-top:6px;color:#9caab9;font-size:11px}
+.esc-mini{font-size:12px;color:#a1afbd;margin:9px 0}
+.esc-calendar-wrap{overflow:auto;background:#111822;border:1px solid #2c3845;border-radius:12px;padding:0;max-width:100%;margin:8px 0 12px}
+.esc-calendar{border-collapse:separate;border-spacing:0;font-size:11px;width:max-content;min-width:100%;text-align:center;table-layout:auto}
+.esc-calendar th,.esc-calendar td{border-bottom:1px solid #293543;border-right:1px solid #293543;padding:7px 4px;min-width:29px;color:#e4ecf5;background:#111822}
+.esc-calendar th{font-weight:750;background:#1a2531}.esc-calendar th:first-child,.esc-calendar td:first-child{position:sticky;left:0;min-width:125px;text-align:left;z-index:1;padding:9px;background:#172330}
+.esc-calendar td.esc-t{background:#153c34;color:#75ebc2;font-weight:800}.esc-calendar td.esc-f{background:#493922;color:#ffd082;font-weight:800}.esc-calendar td.esc-q{color:#8496a9}
+.esc-calendar .esc-weekend{color:#fbbf60}.esc-calendar .esc-selected{box-shadow:inset 0 -3px #9eaaff}
+.esc-legend{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.esc-turnos{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}.esc-funcoes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:10px}.esc-funcao{background:#101822;border-radius:8px;padding:8px;text-align:center;min-width:0}.esc-funcao strong{display:block;font-size:20px;color:#e3f2ff}.esc-funcao span{display:block;font-size:10px;color:#a0aebb;overflow-wrap:anywhere}.esc-person small,.esc-mach-person small{display:block;font-size:10px;color:#9daab7;margin-top:2px}.esc-fila{margin:8px 0 19px;border:1px solid #2d3b48;border-radius:12px;background:#0e1620;padding:10px}.esc-fila-title{font-weight:750;font-size:12px;color:#a7bacf;margin-bottom:8px}.esc-machines{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:7px}.esc-machine{background:linear-gradient(140deg,#192532,#111a24);border:1px solid #314356;border-top:3px solid var(--coverage);border-radius:9px;min-height:100px;padding:9px;font-size:11px;color:#c7d7e7;min-width:0}.esc-mach-title{font-size:12px;font-weight:800;color:#f2f6fa;margin-bottom:5px}.esc-machine>small{display:block;color:#95a5b4;margin-top:5px}.esc-mach-person{border-top:1px solid #304050;padding-top:5px;margin-top:5px;font-size:10px;overflow-wrap:anywhere}.esc-calendar td.esc-f{background:#482921;color:#ffc3a4}.esc-calendar th{background:#45234f}
+@media(max-width:650px){.esc-turnos{grid-template-columns:1fr}.esc-machines{grid-template-columns:repeat(2,minmax(0,1fr))}.esc-funcoes{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:900px){.esc-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.esc-grid{grid-template-columns:1fr}.esc-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.esc-head{padding:14px}}
+</style>""", unsafe_allow_html=True)
+
+
+def _esc_rel_csv(rows):
+    # Neutraliza fórmulas no Excel para textos cadastrados pelo usuário.
+    def safe(v):
+        return "'" + v if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else v
+    return pd.DataFrame([{k: safe(v) for k, v in r.items()} for r in rows]).to_csv(index=False, sep=";").encode("utf-8-sig")
+
+
+def _esc_painel(config):
+    hoje=_esc_hoje()
+    if "esc_data_painel" not in st.session_state: st.session_state["esc_data_painel"]=hoje
+    c1,c2,c3=st.columns([3,1,2])
+    dia=c1.date_input("Data operacional",key="esc_data_painel")
+    c2.markdown("<div style='height:28px'></div>",unsafe_allow_html=True)
+    c2.button("Hoje",key="esc_hoje",on_click=lambda:st.session_state.__setitem__("esc_data_painel",_esc_hoje()),use_container_width=True)
+    turno=c3.selectbox("Turno",[0,1,2],format_func=lambda t:"Todos" if not t else _ESC_TURNOS[t],key="esc_filtro_turno")
+    ex=_esc_excecoes(*_esc_mes(dia))
+    equipes=[_esc_dia(config,ex,e,dia) for e in _ESC_IDS if not turno or int(_ESC_COD[e][0])==turno]
+    pessoas=[p for e in equipes for p in e["membros"]]
+    if not pessoas:st.info("Calendário disponível. Importe o cadastro dos 87 colaboradores em Cadastros para ver os nomes.")
+    cont={s:sum(p["status"]==s for p in pessoas) for s in _ESC_STATUS}
+    esc_kpis=[("Escalados",cont["T"],"#57DDB2"),("De folga",cont["F"],"#FBBF60"),("Outras ausências",cont["V"]+cont["A"]+cont["X"],"#C5A4FF"),("Sem definição",cont["?"],"#9CA3AF")]
+    st.markdown('<div class="esc-kpis">'+''.join(f'<div class="esc-kpi"><span>{n}</span><strong style="color:{c}">{v}</strong></div>' for n,v,c in esc_kpis)+'</div>',unsafe_allow_html=True)
+    sh=[]
+    for t in ([turno] if turno else [1,2]):
+        ps=[p for p in pessoas if p["turno"]==t and p["status"]=="T"]
+        fun=''.join(f'<div class="esc-funcao"><strong>{sum(p["funcao"]==f for p in ps)}</strong><span>{_esc_html(f)}</span></div>' for f in _ESC_FUNCOES[:4])
+        off=sum(p["turno"]==t and p["status"]=="F" for p in pessoas)
+        sh.append(f'<section class="esc-card" style="--team:#57DDB2"><div class="esc-card-name">{_ESC_TURNOS[t]}</div><div class="esc-shift-number">{len(ps)} <span>escalados · {off} de folga</span></div><div class="esc-funcoes">{fun}</div></section>')
+    st.markdown('<div class="esc-turnos">'+''.join(sh)+'</div>',unsafe_allow_html=True)
+    st.caption("Escalado não confirma presença física. O 3º turno não foi fornecido e não entra nos totais.")
+    c1,c2,c3=st.columns([2,1,1])
+    busca=c1.text_input("Buscar nome / equipe",key="esc_busca").strip().upper()
+    situacao=c2.selectbox("Situação",["todos","T","F","ausencias","?"],format_func=lambda v:"Todas" if v=="todos" else "Outras ausências" if v=="ausencias" else _ESC_STATUS[v],key="esc_filtro_situacao")
+    func=c3.selectbox("Função",["Todas"]+list(_ESC_FUNCOES),key="esc_filtro_funcao")
+    export=[];blocos=[]
+    for e in equipes:
+        ms=[p for p in e["membros"] if (not busca or busca in p["nome"] or busca in _ESC_COD[e["id"]]) and (func=="Todas" or p["funcao"]==func)
+            and (situacao=="todos" or (p["status"] in ("V","A","X") if situacao=="ausencias" else p["status"]==situacao))]
+        if not ms and (busca or situacao!="todos" or func!="Todas"):continue
+        body=''.join(f'<div class="esc-person"><div><span>{_esc_html(p["nome"])}</span><small>{_esc_html(p["funcao"])}</small></div>{_esc_badge(p["status"])}</div>' for p in ms) or '<div class="esc-mini">Sem integrantes cadastrados.</div>'
+        foot=f'{sum(p["status"]=="T" for p in e["membros"])} trabalho · {sum(p["status"]=="F" for p in e["membros"])} folga'
+        blocos.append(f'<section class="esc-card" style="--team:{_ESC_CORES[e["status"]]}"><div class="esc-card-top"><div class="esc-card-name">Equipe {_esc_html(_ESC_COD[e["id"]])}</div>{_esc_badge(e["status"])}</div><div class="esc-sub">{e["turno"]}º turno · {len(e["membros"])} colaboradores</div><div class="esc-persons">{body}</div><div class="esc-card-foot">{foot}</div></section>')
+        export.extend({"Data":dia.strftime("%d/%m/%Y"),"Turno":p["turno"],"Equipe":p["equipe"],"Nome":p["nome"],"Função":p["funcao"],"Situação":_ESC_STATUS[p["status"]]} for p in ms)
+    st.markdown('<div class="esc-grid">'+''.join(blocos)+'</div>',unsafe_allow_html=True)
+    if not blocos:st.info("Nenhum resultado para os filtros.")
+    if export:st.download_button("Baixar lista filtrada (.csv)",_esc_rel_csv(export),file_name=f"escala_{dia.isoformat()}.csv",mime="text/csv",key="esc_export_dia")
+
+def _esc_calendario(config):
+    dia=st.date_input("Data do mês",value=_esc_hoje(),key="esc_mes")
+    t=st.radio("Turno",[1,2],format_func=lambda t:_ESC_TURNOS[t],horizontal=True,key="esc_mes_turno")
+    ini,fim=_esc_mes(dia);ex=_esc_excecoes(ini,fim)
+    dias=[ini+timedelta(days=i) for i in range(fim.day)]
+    meses=["Janeiro","Fevereiro","Março","Abril","Maio","Junho","Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"]
+    st.subheader(f"{meses[dia.month-1]} de {dia.year}")
+    st.markdown('<div class="esc-legend">'+_esc_badge("T")+_esc_badge("F")+_esc_badge("?")+'<span class="esc-mini">* exceção manual</span></div>',unsafe_allow_html=True)
+    header='<tr><th>Equipe</th>'+''.join(f'<th class="{"esc-weekend" if d.weekday()>=5 else ""} {"esc-selected" if d==dia else ""}">{d.day:02}<br>{["Seg","Ter","Qua","Qui","Sex","Sáb","Dom"][d.weekday()]}</th>' for d in dias)+'<th>Trab.</th><th>Folga</th></tr>'
+    rows=[];dados=[];cols=[]
+    for e in _ESC_IDS:
+        if int(_ESC_COD[e][0])!=t:continue
+        vals=[_esc_dia(config,ex,e,d) for d in dias];cols.append(vals)
+        cells=[]
+        for d,v in zip(dias,vals):
+            s=v["status"];cls=s.lower() if s in "TF" else "q"
+            cells.append(f'<td class="esc-{cls} {"esc-selected" if d==dia else ""}">{s}{"*" if v["excecao"] else ""}</td>')
+            dados.append({"Data":d.strftime("%d/%m/%Y"),"Equipe":_ESC_COD[e],"Turno":t,"Situação":_ESC_STATUS[s]})
+        rows.append(f'<tr><td>Equipe {_ESC_COD[e]}</td>{"".join(cells)}<td>{sum(v["status"]=="T" for v in vals)}</td><td>{sum(v["status"]=="F" for v in vals)}</td></tr>')
+    for status,label in [("T","Equipes trabalhando"),("F","Equipes de folga")]:
+        rows.append(f'<tr><td>{label}</td>'+''.join(f'<td>{sum(v[i]["status"]==status for v in cols)}</td>' for i in range(len(dias)))+'<td></td><td></td></tr>')
+    st.markdown('<div class="esc-calendar-wrap"><table class="esc-calendar">'+header+''.join(rows)+'</table></div>',unsafe_allow_html=True)
+    st.caption("Ciclo de 42 dias conferido com o calendário fornecido de dezembro/2026 até dezembro/2027. Os próximos anos usam a mesma projeção; alterações podem ser cadastradas.")
+    st.download_button("Baixar calendário mensal (.csv)",_esc_rel_csv(dados),file_name=f"escala_{dia:%Y_%m}_T{t}.csv",mime="text/csv")
+    st.markdown(f"**Colaboradores em {dia:%d/%m/%Y}**")
+    ps=_esc_pessoas_turno(config,ex,dia,t)
+    if ps:st.dataframe(pd.DataFrame([{"Equipe":p["equipe"],"Colaborador":p["nome"],"Função":p["funcao"],"Situação":_ESC_STATUS[p["status"]]} for p in ps.values()]),hide_index=True,use_container_width=True)
+    else:st.info("Importe os colaboradores para ver este detalhamento.")
+
+def _esc_cadastros(config):
+    st.subheader("Cadastro de colaboradores")
+    st.caption("O calendário A–F já está configurado. Importe o arquivo de cadastro entregue com o aplicativo. Os dados pessoais ficam no banco, não no código do GitHub.")
+    with st.expander("Importar cadastro completo (12 equipes)",expanded=not any(v[-1]["integrantes"] for v in config.values())):
+        f=st.file_uploader("Cadastro_Equipes_Afiacao.csv",type=["csv"],key="esc_import")
+        if f is not None:
+            try:
+                grupos=_esc_ler_csv(f.getvalue())
+                total=sum(map(len,grupos.values()))
+                st.dataframe(pd.DataFrame([{"Equipe":_ESC_COD[e],"Colaboradores":len(ps),"Operadores":sum(p["funcao"]=="Operador CNC" for p in ps),"Preparadores":sum(p["funcao"]=="Preparador" for p in ps),"Líderes/Técnicos":sum(p["funcao"] in ("Líder","Técnico") for p in ps)} for e,ps in grupos.items()]),hide_index=True,use_container_width=True)
+                ini=st.date_input("Vigência da lista",value=_ESC_REF,min_value=_ESC_REF,key="esc_import_ini")
+                sim=st.checkbox(f"Confirmo a importação de {total} colaboradores e a substituição da lista nesta vigência.",key="esc_import_confirma")
+                if st.button("Importar equipes",disabled=not sim,type="primary",key="esc_importar"):
+                    _esc_importar(config,grupos,ini);st.session_state["_esc_msg"]=f"{total} colaboradores importados.";st.rerun()
+            except ValueError as err:st.error(str(err))
+            except Exception: _esc_invalidar();st.error("Não foi possível confirmar a gravação. Atualize e confira o cadastro.")
+    st.divider()
+    eq=st.selectbox("Equipe",_ESC_IDS,format_func=lambda e:_ESC_COD[e],key="esc_cad_eq_v2")
+    ini=st.date_input("Editar com vigência a partir de",value=max(_ESC_REF,_esc_hoje()),min_value=_ESC_REF,key="esc_cad_ini_v2")
+    v=_esc_versao(config,eq,ini) or _esc_base(eq)
+    st.caption(f"{_ESC_TURNOS[int(_ESC_COD[eq][0])]} · versão de {v['inicio']:%d/%m/%Y}. Valores anteriores a esta vigência são preservados.")
+    k=f"esc_cad2_{eq}_{ini}_{v['atualizado']}"
+    with st.form("form_"+k):
+        nome=st.text_input("Nome da equipe",value=v["nome"],max_chars=60,key=k+"_nome")
+        manual=st.checkbox("Somente calendário manual",value=not bool(v["ciclo"]),key=k+"_manual")
+        ciclo=st.text_input("Ciclo (T = trabalho; F = folga)",value=v["ciclo"],max_chars=500,key=k+"_ciclo")
+        ref=st.date_input("Primeiro dia do ciclo",value=v["referencia"],key=k+"_ref")
+        df=pd.DataFrame(list(v["detalhes"].values()),columns=["nome","funcao","matricula","usuario"])
+        ed=st.data_editor(df,num_rows="dynamic",hide_index=True,use_container_width=True,key=k+"_editor",
+            column_config={"nome":st.column_config.TextColumn("Nome"),"funcao":st.column_config.SelectboxColumn("Função",options=list(_ESC_FUNCOES),required=True),"matricula":st.column_config.TextColumn("Matrícula"),"usuario":st.column_config.TextColumn("Usuário")})
+        save=st.form_submit_button("Salvar versão",type="primary")
+    if save:
+        try:
+            limpa=lambda x:"" if pd.isna(x) else str(x)
+            ps=[_esc_cadastro_pessoa(limpa(r["nome"]),limpa(r["funcao"]),limpa(r["matricula"]),limpa(r["usuario"])) for r in ed.to_dict("records") if limpa(r["nome"]).strip()]
+            _esc_salvar_config(eq,ini,nome,"" if manual else _esc_ciclo(ciclo),ref,ps,config)
+            st.session_state["_esc_msg"]="Equipe atualizada.";st.rerun()
+        except ValueError as err: st.error(str(err))
+        except Exception: _esc_invalidar();st.error("Não foi possível confirmar a gravação. Atualize antes de repetir.")
+    with st.expander("Histórico da equipe"):
+        st.dataframe(pd.DataFrame([{"Vigência":r["inicio"].isoformat(),"Ciclo":r["ciclo"],"Integrantes":len(r["integrantes"])} for r in reversed(config[eq])]),hide_index=True,use_container_width=True)
+
+# Layout físico de referência — posições fixas; nomes ficam somente no cadastro privado.
+_ESC_IL_BLOCOS = (
+    ("AFC12", "Afiadoras · linhas 1 e 2", "AFC", ((27,28),(25,26),(23,24),(21,22),(19,20),(17,18),(15,16),(13,14),(11,12),(7,10),(9,4),(6,8))),
+    ("RTF12", "Retíficas · linhas 1 e 2", "RTF", ((27,28),(25,26),(23,24),(21,22),(19,20),(16,18),(14,15),(12,13),(10,11),(8,9),(5,7),(3,4),(17,6))),
+    ("RTF34", "Retíficas · linhas 3 e 4", "RTF", ((None,42),(39,40),(37,38),(35,36),(33,34),(31,32),(29,30))),
+    ("AFC34", "Afiadoras · linhas 3 e 4", "AFC", ((41,None),(39,40),(37,38),(35,36),(33,34),(31,32),(29,30))),
+)
+_ESC_IL_POSTOS = {"AFC12":(("POSTO:REINSPECAO","Reinspeção"),("POSTO:01","Posto 01"),("POSTO:02","Posto 02")),
+                  "RTF34":(("POSTO:ORDENS","Liberação de ordens"),)}
+
+def _esc_il_blocos():
+    lookup={(m.split()[0],int(m.split()[1].split("-")[0])):m for m in _esc_maquinas()}
+    return [(b,t,[(lookup[(s,a)] if a else None,lookup[(s,z)] if z else None) for a,z in pares])
+            for b,t,s,pares in _ESC_IL_BLOCOS]
+
+def _esc_il_posicoes():
+    return {p:b for b,t,pares in _esc_il_blocos()
+            for p in [m for par in pares for m in par if m]+["PREP:"+b]+[p for p,_ in _ESC_IL_POSTOS.get(b,())]}
+
+def _esc_il_funcao(pos):
+    return "Preparador" if pos.startswith("PREP:") else "Operador CNC"
+
+def _esc_il_mapa(aloc):
+    mapa={p:[] for p in _esc_il_posicoes()}
+    for a in aloc:
+        if a["maquina"] in mapa and a["pessoa"] not in mapa[a["maquina"]]:
+            mapa[a["maquina"]].append(a["pessoa"])
+    return mapa
+
+def _esc_il_fingerprint(aloc):
+    return hashlib.sha256(json.dumps(sorted((a["maquina"],a["pessoa"]) for a in aloc),ensure_ascii=False).encode()).hexdigest()
+
+def _esc_il_valida(aloc,ps):
+    erros=[];vistos=set();posicoes=_esc_il_posicoes()
+    for a in aloc:
+        m,n=a["maquina"],a["pessoa"]
+        if m not in posicoes:erros.append(f"Posição desconhecida: {m}")
+        elif ps.get(n,{}).get("status")!="T":erros.append(f"{n} não está escalado para trabalho: {m}")
+        elif ps[n]["funcao"]!=_esc_il_funcao(m):erros.append(f"Função incompatível em {m}: {n}")
+        if (m,n) in vistos:erros.append(f"Vínculo duplicado: {m} — {n}")
+        vistos.add((m,n))
+    return erros
+
+def _esc_il_retorna(antes,depois):
+    return {n for n,p in depois.items() if p["status"]=="T" and antes.get(n,{}).get("status") in ("F","V","A","X")}
+
+def _esc_il_sugerir(base,antes,depois,limite=5):
+    # Não move quem permanece disponível. Preenche em grupos físicos, primeiro com retornos.
+    blocos=_esc_il_posicoes();origem=_esc_il_mapa(base);mapa={p:[] for p in blocos}
+    candidatos={n:p for n,p in depois.items() if p["status"]=="T"}
+    retorna=_esc_il_retorna(antes,depois)
+    cargas={n:0 for n in candidatos};usos={n:0 for n in candidatos}
+    areas={n:set() for n in candidatos}
+    maq=_esc_il_maquinas_set()
+    for p,ns in origem.items():
+        for n in ns:
+            if n in candidatos and candidatos[n]["funcao"]==_esc_il_funcao(p):
+                mapa[p].append(n);usos[n]+=1;areas[n].add(blocos[p])
+                if p in maq:cargas[n]+=1
+    for b,t,pares in _esc_il_blocos():
+        # A coluna esquerda e a direita da linha são tratadas conjuntamente, mas
+        # os agrupamentos do responsável anterior são preservados.
+        grupos={}
+        for m in [m for par in pares for m in par if m and not mapa[m]]:
+            chave=origem[m][0] if origem[m] else "__SEM_RESPONSAVEL__"
+            grupos.setdefault(chave,[]).append(m)
+        for ms in grupos.values():
+            restantes=list(ms)
+            while restantes:
+                op=[n for n,p in candidatos.items() if p["funcao"]=="Operador CNC" and cargas[n]<limite]
+                if not op:break
+                # Se possível, um único retorno cobre todo o grupo, sem deslocar quem fica.
+                n=min(op,key=lambda n:(n not in retorna,usos[n]>0,cargas[n]+len(restantes)>limite,
+                                        bool(areas[n]) and b not in areas[n],cargas[n],usos[n],n))
+                novos=restantes[:limite-cargas[n]]
+                for m in novos:mapa[m].append(n);cargas[n]+=1;usos[n]+=1;areas[n].add(b)
+                restantes=restantes[len(novos):]
+    for b,t,_ in _esc_il_blocos():
+        for pos,quant in [("PREP:"+b,max(1,len(origem["PREP:"+b])))]+[(p,1) for p,_ in _ESC_IL_POSTOS.get(b,())]:
+            while len(mapa[pos])<quant:
+                op=[n for n,p in candidatos.items() if p["funcao"]==_esc_il_funcao(pos) and n not in mapa[pos]]
+                # Evita distribuir automaticamente um preparador em mais de um bloco.
+                if pos.startswith("PREP:"):op=[n for n in op if not usos[n]]
+                if not op:break
+                n=min(op,key=lambda n:(n not in retorna,usos[n]>0,cargas[n],usos[n],n))
+                mapa[pos].append(n);usos[n]+=1;areas[n].add(b)
+    return [{"maquina":p,"pessoa":n} for p,ns in mapa.items() for n in ns]
+
+def _esc_il_maquinas_set():
+    return set(_esc_maquinas())
+
+def _esc_il_atual(dia,turno):
+    _esc_config_cache.clear();_esc_ex_cache.clear();_esc_aloc_cache.clear()
+    cfg=_esc_config();ex=_esc_excecoes(dia,dia)
+    return cfg,ex,_esc_pessoas_turno(cfg,ex,dia,turno),_esc_alocacoes(dia,turno)
+
+def _esc_il_cmds(dia,turno,novo,atual):
+    # Grava somente diferenças; não relança todas as linhas e não toca outros dias.
+    a={(r["maquina"],r["pessoa"]) for r in atual};b={(r["maquina"],r["pessoa"]) for r in novo}
+    agora=datetime.now(FUSO_BR).isoformat()
+    return [(f"DELETE FROM {_ESC_ALOC} WHERE dia=? AND turno=? AND maquina=? AND pessoa=?",[dia.isoformat(),turno,m,n]) for m,n in sorted(a-b)]+[
+        (f"INSERT INTO {_ESC_ALOC}(dia,turno,maquina,pessoa,atualizado) VALUES(?,?,?,?,?) ON CONFLICT(dia,turno,maquina,pessoa) DO NOTHING",[dia.isoformat(),turno,m,n,agora]) for m,n in sorted(b-a)]
+
+def _esc_il_salvar(dia,turno,novo,esperado):
+    if not _esc_autorizado():raise PermissionError("Acesso não autorizado.")
+    with _esc_il_trava():
+        _,_,ps,atual=_esc_il_atual(dia,turno)
+        if _esc_il_fingerprint(atual)!=esperado:raise ValueError("O layout foi alterado. Atualize antes de salvar.")
+        erros=_esc_il_valida(novo,ps)
+        if erros:raise ValueError("; ".join(erros[:4]))
+        cmds=_esc_il_cmds(dia,turno,novo,atual)
+        if cmds:_v2_transacao(cmds)
+        _esc_aloc_cache.clear()
+        return len(cmds)
+
+def _esc_il_trava():
+    cache=_runtime_db_cache()
+    with cache["lock"]:return cache.setdefault("esc_layout_write_lock",threading.RLock())
+
+def _esc_il_ler_referencia(carga):
+    if len(carga)>500000:raise ValueError("Arquivo acima do limite.")
+    try:s=carga.decode("utf-8-sig")
+    except UnicodeError:s=carga.decode("cp1252")
+    r=_esc_csv.DictReader(_esc_io.StringIO(s),delimiter=";")
+    if not {"Data","Turno","Posicao","Nome","Situacao"}.issubset(r.fieldnames or []):raise ValueError("Use o modelo de CSV de layout de referência.")
+    dias=set();aloc=[];exc={}
+    for row in r:
+        d=_esc_date.fromisoformat(row["Data"].strip());tu=int(row["Turno"]);dias.add((d,tu))
+        p=row["Posicao"].strip();n=" ".join(row["Nome"].upper().split());s=row["Situacao"].strip()
+        if not n or tu not in (1,2) or (not p and not s):raise ValueError("Linha inválida.")
+        if p:aloc.append({"maquina":p,"pessoa":n})
+        if s:
+            if s not in ("T","F","V","A","X") or n in exc:raise ValueError("Exceção inválida ou duplicada.")
+            exc[n]=s
+    if len(dias)!=1 or not aloc:raise ValueError("O arquivo deve conter um único dia/turno e pelo menos uma posição.")
+    d,tu=dias.pop()
+    return d,tu,aloc,exc
+
+def _esc_il_importar(dia,turno,aloc,excecoes,esperado):
+    if not _esc_autorizado():raise PermissionError("Acesso não autorizado.")
+    with _esc_il_trava():
+        config,ex,ps,atual=_esc_il_atual(dia,turno)
+        if _esc_il_fingerprint(atual)!=esperado:raise ValueError("Outro layout foi salvo. Confira antes de importar.")
+        cmds=[];agora=datetime.now(FUSO_BR).isoformat()
+        for n,s in excecoes.items():
+            if n not in ps:raise ValueError("Importe primeiro o cadastro de equipes vigente: "+n)
+            eq=_ESC_ID[ps[n]["equipe"]]
+            ex[(dia.isoformat(),eq,n)]=s
+            cmds.append((f"""INSERT INTO {_ESC_EX}(dia,equipe,pessoa,status,atualizado) VALUES(?,?,?,?,?)
+                ON CONFLICT(dia,equipe,pessoa) DO UPDATE SET status=excluded.status,atualizado=excluded.atualizado""",[dia.isoformat(),eq,n,s,agora]))
+        ps=_esc_pessoas_turno(config,ex,dia,turno)
+        erros=_esc_il_valida(aloc,ps)
+        if erros:raise ValueError("; ".join(erros[:6]))
+        cmds+=_esc_il_cmds(dia,turno,aloc,atual)
+        if cmds:_v2_transacao(cmds)
+        _esc_invalidar()
+
+def _esc_il_nome(n,ps):
+    # Primeiro nome + sobrenome quando necessário, nomes completos no tooltip/editor.
+    w=n.split()
+    if not w:return n
+    outros=[p for p in ps if p.split()[0]==w[0]]
+    return " ".join(w[:2]) if len(outros)>1 else w[0]
+
+def _esc_il_visual(aloc,base,antes,ps):
+    mapa=_esc_il_mapa(aloc);origem=_esc_il_mapa(base);retorna=_esc_il_retorna(antes,ps)
+    cores={"Mantido":"#57DDB2","Retorno":"#7CB9FF","Realocado":"#C5A4FF","Indisponível":"#FF8B92","Sem alocação":"#FBBF60"}
+    def nomes(p):
+        if not p:return '<span class="il-empty">—</span>'
+        if not mapa[p]:return '<span class="il-person" style="--il-c:#FBBF60">Sem alocação</span>'
+        out=[]
+        for n in mapa[p]:
+            estado="Indisponível" if ps.get(n,{}).get("status")!="T" or ps[n].get("funcao")!=_esc_il_funcao(p) else "Mantido" if n in origem[p] else "Retorno" if n in retorna else "Realocado"
+            out.append(f'<span class="il-person" style="--il-c:{cores[estado]}" title="{_esc_html(n)} · {estado}">{_esc_html(_esc_il_nome(n,ps))}</span>')
+        return "".join(out)
+    cards=[]
+    for b,t,pares in _esc_il_blocos():
+        ms=[m for par in pares for m in par if m]
+        cob=sum(any(ps.get(n,{}).get("status")=="T" and ps[n].get("funcao")=="Operador CNC" for n in mapa[m]) for m in ms)
+        operadores=len({n for m in ms for n in mapa[m] if ps.get(n,{}).get("status")=="T" and ps[n].get("funcao")=="Operador CNC"})
+        linhas=[]
+        for l,r in pares:
+            linhas.append(f'<div class="il-row"><div class="il-names">{nomes(l)}</div><div class="il-rail">{_esc_html(l or "—")}</div><div class="il-rail">{_esc_html(r or "—")}</div><div class="il-names">{nomes(r)}</div></div>')
+        postos="".join(f'<div class="il-post"><span>{label}</span><div>{nomes(pos)}</div></div>' for pos,label in _ESC_IL_POSTOS.get(b,()))
+        cards.append(f'<section class="il-block"><div class="il-head"><b>{t}</b><small>{cob}/{len(ms)} máquinas · {operadores} operadores</small></div><div class="il-prep"><span>Preparação</span><div>{nomes("PREP:"+b)}</div></div><div class="il-row il-label"><span>Operador</span><span>Linha</span><span>Linha</span><span>Operador</span></div>{"".join(linhas)}{postos}</section>')
+    legend="".join(f'<span><i style="background:{c}"></i>{k}</span>' for k,c in cores.items())
+    st.markdown("""<style>
+    .il-legend{display:flex;gap:15px;flex-wrap:wrap;color:#e0e7ef;font-size:12px;margin:8px 0 16px}.il-legend span{display:flex;align-items:center;gap:6px}.il-legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
+    .il-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr));gap:16px;align-items:start}.il-block{background:#111e2d;border:1px solid #334a5f;border-radius:13px;overflow:hidden;color:#f2f6fb;box-shadow:0 5px 17px #0003}.il-head{padding:14px 13px;background:#19344a;border-bottom:1px solid #34566a;display:flex;align-items:flex-start;flex-direction:column;gap:2px}.il-head b{font-size:16px;color:#f3f9ff}.il-head small{color:#b6c9db}.il-prep,.il-post{display:flex;gap:8px;align-items:center;padding:8px 10px;border-bottom:1px solid #334455;background:#192a39}.il-prep>span,.il-post>span{color:#b9ccdc;min-width:92px;font-size:12px}.il-prep>div,.il-post>div{display:flex;flex-wrap:wrap;gap:4px}
+    .il-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.87fr) minmax(0,.87fr) minmax(0,1fr);gap:5px;align-items:stretch;padding:4px 7px;border-bottom:1px solid #26394b}.il-label{text-align:center;font-size:11px;color:#a6b9cd;background:#0e1a27}.il-names{display:flex;justify-content:center;flex-direction:column;gap:2px;min-width:0}.il-person{color:var(--il-c);background:#26394a;border-left:3px solid var(--il-c);font-size:12px;line-height:1.35;font-weight:650;padding:5px 6px;border-radius:5px;overflow-wrap:anywhere}.il-rail{font-size:11px;letter-spacing:-.15px;text-align:center;font-weight:700;display:flex;align-items:center;justify-content:center;background:#203e50;color:#e1f0e9;border:1px solid #3c5765;border-radius:5px;padding:4px 2px;overflow-wrap:anywhere}.il-empty{text-align:center;color:#91a7b4}.il-post{background:#243246}
+    </style>"""+f'<div class="il-legend">{legend}</div><div class="il-grid">{"".join(cards)}</div>',unsafe_allow_html=True)
+
+def _esc_layout(config):
+    st.subheader("Layout inteligente de pessoas")
+    st.caption("Planeje o próximo turno mantendo os agrupamentos físicos. Sugestões não alteram a produção e só são gravadas após confirmação.")
+    with st.expander("Importar layout de referência (CSV)"):
+        arquivo=st.file_uploader("Layout de referência",type=["csv"],key="esc_il_csv")
+        if arquivo is not None:
+            try:
+                d,t,aloc,exc=_esc_il_ler_referencia(arquivo.getvalue())
+                atual=_esc_alocacoes(d,t)
+                st.write(f"{d:%d/%m/%Y} · {t}º turno · {len(aloc)} vínculos · {len(exc)} exceções pontuais")
+                if exc:st.dataframe(pd.DataFrame([{"Nome":n,"Situação":_ESC_STATUS[s]} for n,s in exc.items()]),hide_index=True)
+                confirma=st.checkbox("Confirmo a importação das posições e exceções deste arquivo"+(" e a substituição do layout já salvo." if atual else "."),key="esc_il_confirm_import")
+                if st.button("Importar referência",key="esc_il_import",disabled=not confirma,type="primary"):
+                    _esc_il_importar(d,t,aloc,exc,_esc_il_fingerprint(atual))
+                    st.session_state["_esc_msg"]="Layout de referência importado.";st.rerun()
+            except ValueError as e:st.error(str(e))
+            except Exception:st.error("Não foi possível confirmar a importação. Atualize antes de repetir.")
+    c1,c2,c3=st.columns([1,1,2])
+    dia=c1.date_input("Data do layout",value=_esc_hoje()+timedelta(days=1),key="esc_il_data")
+    turno=c2.selectbox("Turno",[1,2],format_func=lambda t:_ESC_TURNOS[t],key="esc_il_turno")
+    modo=c3.radio("Visualização",["Sugestão automática","Layout salvo"],horizontal=True,key="esc_il_modo")
+    ref=c1.date_input("Usar layout de",value=dia-timedelta(days=1),key=f"esc_il_ref_{dia}_{turno}",max_value=dia-timedelta(days=1)) if modo=="Sugestão automática" else dia-timedelta(days=1)
+    limite=c2.number_input("Máx. máquinas por operador (novas alocações)",min_value=1,max_value=15,value=5,step=1,key="esc_il_limite") if modo=="Sugestão automática" else 5
+    ex=_esc_excecoes(min(ref,dia),max(ref,dia));ps=_esc_pessoas_turno(config,ex,dia,turno);antes=_esc_pessoas_turno(config,ex,ref,turno)
+    atual=_esc_alocacoes(dia,turno);base=_esc_alocacoes(ref,turno)
+    if not ps:
+        st.warning("Importe primeiro o cadastro de equipes com vigência nesta data.");return
+    if modo=="Sugestão automática" and not base:
+        st.warning("Não há layout salvo na data de referência. Importe ou cadastre um layout antes de gerar sugestões.")
+        return
+    plano=_esc_il_sugerir(base,antes,ps,int(limite)) if modo=="Sugestão automática" else atual
+    if modo=="Sugestão automática" and atual:st.info("Já existe um layout salvo para esta data. A sugestão não o substitui até você confirmar.")
+    inicial=_esc_il_mapa(plano)
+    retornos=_esc_il_retorna(antes,ps)
+    saindo=sorted(n for n,p in antes.items() if p["status"]=="T" and ps.get(n,{}).get("status")!="T")
+    disponiveis={n:p for n,p in ps.items() if p["status"]=="T"}
+    with st.expander("Quem sai de folga e quem retorna",expanded=True):
+        x,y=st.columns(2)
+        x.markdown(f"**Saem da escala: {len(saindo)}**")
+        for n in saindo:x.caption(f"{n} · {_ESC_STATUS.get(ps.get(n,{}).get('status','?'))}")
+        y.markdown(f"**Retornam: {len(retornos)}**")
+        for n in sorted(retornos):y.caption(f"{n} · {ps[n]['funcao']}")
+    st.caption("Revise e edite as posições abaixo. Preparadores e operadores são separados por função; a habilitação individual de cada máquina deve ser conferida pelo responsável.")
+    entradas=[{"Posição":p,"Colaborador":n} for p,ns in inicial.items() for n in (ns or [""])]
+    opcoes=sorted(set(disponiveis)|{r["pessoa"] for r in plano})
+    chave=hashlib.sha256((str(dia)+str(turno)+str(ref)+modo+str(limite)+_esc_il_fingerprint(plano)+_esc_il_fingerprint(atual)+str(opcoes)).encode()).hexdigest()[:18]
+    with st.expander("Editar distribuição por máquina, preparação e apoio"):
+        edit=st.data_editor(pd.DataFrame(entradas),column_config={
+            "Posição":st.column_config.SelectboxColumn("Posição",options=list(_esc_il_posicoes()),required=True),
+            "Colaborador":st.column_config.SelectboxColumn("Colaborador",options=[""]+opcoes)},
+            num_rows="dynamic",hide_index=True,use_container_width=True,key="esc_il_editor_"+chave)
+    dados=[];incompletos=False
+    for r in edit.fillna("").to_dict("records"):
+        p,n=str(r["Posição"]).strip(),str(r["Colaborador"]).strip()
+        if n and not p:incompletos=True
+        elif n:dados.append({"maquina":p,"pessoa":n})
+    mapa=_esc_il_mapa(dados);erros=_esc_il_valida(dados,ps)
+    if incompletos:erros.append("Há colaborador sem posição selecionada.")
+    maq=_esc_il_maquinas_set();cobertas=sum(any(n in disponiveis and ps[n]["funcao"]=="Operador CNC" for n in mapa[m]) for m in maq)
+    vinculados={n for p,ns in mapa.items() for n in ns if n in disponiveis and ps[n]["funcao"]==_esc_il_funcao(p)}
+    stats=[("Escalados",len(disponiveis),"#7CB9FF"),("Máquinas cobertas",f"{cobertas}/{len(maq)}","#57DDB2"),("Sem cobertura",len(maq)-cobertas,"#FBBF60"),("Pessoas alocadas",len(vinculados),"#C5A4FF")]
+    st.markdown('<div class="esc-kpis">'+''.join(f'<div class="esc-kpi"><span>{n}</span><strong style="color:{c}">{v}</strong></div>' for n,v,c in stats)+'</div>',unsafe_allow_html=True)
+    _esc_il_visual(dados,base,antes,ps)
+    with st.expander("Carga de trabalho e pendências",expanded=False):
+        linhas=[]
+        for n,p in disponiveis.items():
+            ms=[m for m in maq if n in mapa[m]]
+            outros=[pos for pos,ns in mapa.items() if pos not in maq and n in ns]
+            linhas.append({"Colaborador":n,"Equipe":p["equipe"],"Função":p["funcao"],"Máquinas":len(ms),"Apoio / preparação":", ".join(outros),"Situação":"Retorno" if n in retornos else "Trabalho"})
+        st.dataframe(pd.DataFrame(linhas).sort_values(["Máquinas","Colaborador"],ascending=[False,True]),hide_index=True,use_container_width=True)
+        sem=[m for m in sorted(maq) if not any(n in disponiveis and ps[n]["funcao"]=="Operador CNC" for n in mapa[m])]
+        if sem:st.warning("Máquinas sem cobertura: "+", ".join(sem))
+        sem_prep=[b for b,t,_ in _esc_il_blocos() if not any(n in disponiveis and ps[n]["funcao"]=="Preparador" for n in mapa["PREP:"+b])]
+        if sem_prep:st.warning("Blocos sem preparador: "+", ".join(sem_prep))
+        sobrecarga=[r["Colaborador"] for r in linhas if r["Máquinas"]>limite]
+        if sobrecarga:st.warning("Acima do limite de referência (atribuições mantidas ou editadas): "+", ".join(sobrecarga))
+    if erros:st.error("Revise antes de salvar: "+"; ".join(erros[:5]))
+    exp=st.checkbox("Revisei as qualificações, a distribuição e as pendências. Confirmo a gravação deste layout.",key="esc_il_confirm_"+chave)
+    a,b=st.columns(2)
+    if a.button("Salvar layout do dia",type="primary",disabled=not exp or bool(erros),key="esc_il_save"):
+        try:
+            _esc_il_salvar(dia,turno,dados,_esc_il_fingerprint(atual))
+            st.session_state["_esc_msg"]="Layout salvo com sucesso.";st.rerun()
+        except ValueError as e:st.error(str(e))
+        except Exception:st.error("Não foi possível confirmar a gravação. Atualize e confira.")
+    rows=[{"Data":dia.isoformat(),"Turno":turno,"Posicao":r["maquina"],"Nome":r["pessoa"],"Situacao":""} for r in dados]
+    if rows:b.download_button("Baixar layout (.csv)",_esc_rel_csv(rows),file_name=f"layout_{dia}_T{turno}.csv",mime="text/csv")
+
+
+
+def _esc_proximas_folgas(config):
+    st.subheader("Folgas de hoje e amanhã")
+    dia=st.date_input("Data de referência",value=_esc_hoje(),key="esc_folgas_ref")
+    amanha=dia+timedelta(days=1)
+    ex=_esc_excecoes(dia,amanha)
+    colunas=st.columns(2)
+    for col,d,rotulo in zip(colunas,[dia,amanha],["Hoje" if dia==_esc_hoje() else "Data selecionada","Amanhã" if dia==_esc_hoje() else "Dia seguinte"]):
+        eqs=[_esc_dia(config,ex,e,d) for e in _ESC_IDS]
+        ps=[p for e in eqs for p in e["membros"]];off=[p for p in ps if p["status"]=="F"]
+        trab=sum(p["status"]=="T" for p in ps)
+        cards=[f'<div class="esc-card" style="--team:#FBBF60"><div class="esc-card-name">{rotulo} · {d:%d/%m/%Y}</div><div class="esc-shift-number" style="color:#FBBF60">{len(off)} <span>de folga · {trab} escalados</span></div></div>']
+        for t in (1,2):
+            grupo=[p for p in off if p["turno"]==t]
+            cods=[_ESC_COD[e["id"]] for e in eqs if e["turno"]==t and e["status"]=="F"]
+            corpo=''.join(f'<div class="esc-person"><div>{_esc_html(p["nome"])}<small>{_esc_html(p["funcao"])} · {p["equipe"]}</small></div>{_esc_badge("F")}</div>' for p in grupo)
+            cards.append(f'<div class="esc-card" style="--team:#FBBF60;margin-top:10px"><div class="esc-card-top"><div class="esc-card-name">{t}º turno · {len(grupo)} pessoa(s)</div></div><div class="esc-sub">Equipes de folga: {", ".join(cods) or "nenhuma"}</div>{corpo or "<div class=esc-mini>Nenhum colaborador de folga registrado.</div>"}</div>')
+        col.markdown(''.join(cards),unsafe_allow_html=True)
+    st.caption("A lista considera as exceções registradas e mostra folgas previstas, não a presença real.")
+
+def _esc_ajustes(config):
+    st.subheader("Trocas e exceções")
+    st.caption("Registre folgas, trabalho e ausências em dias específicos, sem mudar o ciclo recorrente. Para uma troca entre duas equipes, registre as duas alterações.")
+    cols = st.columns(2)
+    ini = cols[0].date_input("De", value=_esc_hoje(), key="esc_ex_ini")
+    fim = cols[1].date_input("Até", value=ini, key=f"esc_ex_fim_{ini.isoformat()}")
+    ex = _esc_excecoes(*_esc_mes(ini))
+    eq = st.selectbox("Equipe", _ESC_IDS,
+        format_func=lambda e: _ESC_COD[e], key="esc_ex_eq")
+    vers = _esc_versao(config, eq, ini)
+    membros = vers["integrantes"] if vers else []
+    # Inclui exceções existentes da equipe para permitir a remoção de nomes antigos.
+    antigos = {p for (d, e, p) in ex if e==eq and p!=_ESC_EQ}
+    pessoa = st.selectbox("Aplicar para", [_ESC_EQ]+sorted(set(membros)|antigos),
+        format_func=lambda p: "Equipe inteira" if p==_ESC_EQ else p, key=f"esc_ex_pessoa_{eq}_{ini.isoformat()}")
+    opcoes = ["padrao","T","F"] if pessoa==_ESC_EQ else ["padrao","T","F","V","A","X"]
+    status = st.selectbox("Situação", opcoes,
+        format_func=lambda s: "Remover exceção / voltar à regra" if s=="padrao" else _ESC_STATUS[s], key=f"esc_ex_status_{eq}_{pessoa}")
+    if fim >= ini:
+        st.caption(f"Período selecionado: {(fim-ini).days+1} dia(s).")
+    if st.button("Aplicar alteração", type="primary", key="esc_aplicar_ex", use_container_width=True):
+        try:
+            _esc_salvar_excecao(config, eq, pessoa, ini, fim, status)
+            st.session_state["_esc_msg"] = "Exceção removida." if status=="padrao" else "Alteração de escala registrada."
+            st.rerun()
+        except ValueError as err:
+            st.error(str(err))
+        except Exception:
+            _esc_invalidar()
+            st.error("Não foi possível confirmar a gravação. Atualize e confira a escala.")
+    st.markdown("**Exceções registradas no mês inicial**")
+    linhas = [{"Data":_esc_date.fromisoformat(d).strftime("%d/%m/%Y"),"Equipe":_esc_dia(config, {}, e, _esc_date.fromisoformat(d))["nome"],"Colaborador":"Equipe inteira" if p==_ESC_EQ else p,"Situação":_ESC_STATUS[s]}
+              for (d,e,p),s in sorted(ex.items()) if e==eq]
+    if linhas:
+        st.dataframe(pd.DataFrame(linhas), hide_index=True, use_container_width=True)
+    else:
+        st.caption("Não há exceções registradas para essa equipe neste mês.")
+
+
+def tela_plataforma_escalas():
+    if not _esc_autorizado():
+        st.session_state["sistema_selecionado"] = "escalas"
+        st.session_state.pop("_esc_autorizado", None)
+        mudar_tela("escalas_login", forcar_rerun=True)
+        return
+    _esc_css()
+    c1, c2, c3 = st.columns([7,1.5,1])
+    c1.markdown('<div class="esc-head"><h2>Escalas Digitais</h2><p>Equipes A–F · 1º e 2º turno · Afiação Digital</p></div>', unsafe_allow_html=True)
+    c2.button("Atualizar", key="esc_atualizar", use_container_width=True, on_click=_esc_invalidar)
+    c3.button("Sair", key="esc_sair", use_container_width=True, on_click=_esc_sair)
+    msg = st.session_state.pop("_esc_msg", None)
+    if msg:
+        st.success(msg)
+    try:
+        _esc_schema()
+        config = _esc_config()
+        secao = st.radio("Seção", ["Painel diário","Folgas hoje e amanhã","Calendário","Layout de máquinas","Cadastros","Trocas e exceções"],
+                         horizontal=True, key="esc_secao", label_visibility="collapsed")
+        if secao == "Painel diário": _esc_painel(config)
+        elif secao == "Calendário": _esc_calendario(config)
+        elif secao == "Folgas hoje e amanhã": _esc_proximas_folgas(config)
+        elif secao == "Layout de máquinas": _esc_layout(config)
+        elif secao == "Cadastros": _esc_cadastros(config)
+        else: _esc_ajustes(config)
+    except Exception:
+        st.error("Escalas indisponíveis no momento. Verifique a conexão e clique em Atualizar. Nenhum dado será apresentado como vazio quando a consulta falhar.")
+
 
 
 # =============================================================
@@ -17607,6 +18499,20 @@ if st.session_state.get("sistema_selecionado") == "teste":
         st.session_state["tela_atual"] = "plataforma_teste" if _teste_acesso_autorizado() else "teste_login"
 else:
     st.session_state.pop("_teste_autorizado", None)
+
+# A escala tem login próprio; não herda nenhuma autorização, inclusive 9999/iTeste.
+if st.session_state.get("tela_atual") in ("escalas_login", "plataforma_escalas"):
+    if st.session_state.get("sistema_selecionado") != "escalas":
+        st.session_state.pop("_esc_autorizado", None)
+        st.session_state["sistema_selecionado"] = "escalas"
+    if st.session_state.get("tela_atual") == "plataforma_escalas" and not _esc_autorizado():
+        st.session_state.pop("_esc_autorizado", None)
+        st.session_state["tela_atual"] = "escalas_login"
+if st.session_state.get("sistema_selecionado") == "escalas":
+    if st.session_state.get("tela_atual") not in ("escalas_login", "plataforma_escalas"):
+        st.session_state["tela_atual"] = "plataforma_escalas" if _esc_autorizado() else "escalas_login"
+else:
+    st.session_state.pop("_esc_autorizado", None)
 tela = st.session_state['tela_atual']
 
 ROTAS_AFIACAO_TOPBAR = {
@@ -17649,6 +18555,8 @@ if (
 if tela == 'portal': tela_portal()
 elif tela == 'teste_login': tela_teste_login()
 elif tela == 'plataforma_teste': tela_plataforma_teste()
+elif tela == 'escalas_login': tela_escalas_login()
+elif tela == 'plataforma_escalas': tela_plataforma_escalas()
 elif tela == 'login': tela_login()
 elif tela == 'usinagem_login': tela_usinagem_login()
 elif tela == 'usinagem_menu': tela_usinagem_menu()
